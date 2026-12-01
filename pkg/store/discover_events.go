@@ -100,8 +100,8 @@ func (d *DB) UpsertDiscoverEvents(events []DiscoverEvent) (int, error) {
 	if len(events) == 0 {
 		return 0, nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	tx, err := d.db.Begin()
 	if err != nil {

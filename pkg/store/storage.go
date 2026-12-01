@@ -10,8 +10,8 @@ import (
 
 func (d *DB) InsertStorageEvent(network, txHash string, eventIndex int, pkgPath string,
 	blockHeight int, blockTime, kind string, bytesDelta, fee int) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		INSERT OR IGNORE INTO storage_events
 			(network, tx_hash, event_index, pkg_path, block_height, block_time, kind, bytes_delta, fee)

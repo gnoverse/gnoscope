@@ -50,8 +50,8 @@ func (d *DB) AddRealmViews(batch map[ViewKey]int) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	tx, err := d.db.Begin()
 	if err != nil {

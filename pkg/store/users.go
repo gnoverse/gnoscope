@@ -47,8 +47,8 @@ type User struct {
 // the later pass carries the same facts. A name whose row already exists is
 // being re-stated, not contradicted.
 func (d *DB) UpsertUser(network string, u User) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		INSERT OR REPLACE INTO users
 		  (network, name, address, tx_hash, block_height, block_time, alias, deleted)
@@ -64,8 +64,8 @@ func (d *DB) UpsertUser(network string, u User) error {
 // names stay taken -- Delete() sets deleted=true and leaves the nameStore entry
 // exactly so the name cannot be revived by someone else.
 func (d *DB) MarkUserDeleted(network, address string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(
 		`UPDATE users SET deleted = 1 WHERE network = ? AND address = ?`, network, address)
 	return err
@@ -77,8 +77,8 @@ func (d *DB) MarkUserDeleted(network, address string) error {
 // is that the newest name is what an address lookup returns and the older ones
 // stay resolvable, so this is not a cleanup: it is the ranking the realm states.
 func (d *DB) DemoteUserAliases(network, address, current string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(
 		`UPDATE users SET alias = 1 WHERE network = ? AND address = ? AND name != ?`,
 		network, address, current)

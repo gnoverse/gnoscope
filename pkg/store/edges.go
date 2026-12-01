@@ -37,8 +37,8 @@ func (d *DB) UpsertTransferEdges(network string, rows []TransferEdgeRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -70,8 +70,8 @@ func (d *DB) UpsertCallerEdges(network string, rows []CallerEdgeRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	tx, err := d.db.Begin()
 	if err != nil {

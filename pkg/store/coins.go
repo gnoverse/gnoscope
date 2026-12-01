@@ -59,8 +59,8 @@ type CoinLedgerStats struct {
 // number has to stay stable across passes, and filtering first would renumber
 // every row whenever the event list changed shape.
 func (d *DB) InsertCoinTransfer(network, txHash string, eventIdx int, t CoinTransfer) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	_, err := d.db.Exec(`
 		INSERT OR IGNORE INTO coin_transfers
