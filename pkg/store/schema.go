@@ -213,6 +213,10 @@ func NewDB(path string) (*DB, error) {
 	go func() {
 		defer d.background.Done()
 
+		// It holds SQLite's write slot, so it queues with the other writers
+		// instead of racing them there and outlasting their busy_timeout (#527).
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
 		if _, err := db.Exec(`ANALYZE`); err != nil {
 			log.Printf("analyze: %v", err)
 		}

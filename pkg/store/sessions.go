@@ -51,8 +51,8 @@ func splitAllowPaths(s string) []string {
 // oldest first and the live pass walks newest first, so a re-walk of the grant
 // height can easily happen after the revocation has already been recorded.
 func (d *DB) UpsertSessionGrant(g SessionGrant) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		INSERT INTO session_grants
 			(network, session_addr, master, allow_paths, spend_limit, spend_period,
@@ -79,8 +79,8 @@ func (d *DB) UpsertSessionGrant(g SessionGrant) error {
 // re-running a backfill over the same height must not move an older
 // revocation onto a newer grant.
 func (d *DB) RevokeSessionGrant(network, sessionAddr string, height int, blockTime, txHash string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		UPDATE session_grants
 		   SET revoked_height = ?, revoked_time = ?, revoked_tx = ?
@@ -93,8 +93,8 @@ func (d *DB) RevokeSessionGrant(network, sessionAddr string, height int, blockTi
 // RevokeAllSessionGrants is the same for revoke_all_sessions, which names a
 // master and no key.
 func (d *DB) RevokeAllSessionGrants(network, master string, height int, blockTime, txHash string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		UPDATE session_grants
 		   SET revoked_height = ?, revoked_time = ?, revoked_tx = ?
@@ -541,8 +541,8 @@ func sortSessionRealms(rs []SessionRealm) {
 // Idempotent on (network, tx_hash): a transaction has one signer, and the sync
 // walk and any re-walk must agree rather than accumulate.
 func (d *DB) RecordSessionTx(network, txHash, sessionAddr string, height int) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	_, err := d.db.Exec(`
 		INSERT INTO session_txs (network, tx_hash, session_addr, block_height)
 		VALUES (?, ?, ?, ?)

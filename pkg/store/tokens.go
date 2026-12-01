@@ -132,8 +132,8 @@ func ParseTokenValue(s string) int64 {
 // storage_events does it: the number has to stay stable across passes, and
 // filtering first would renumber rows whenever the event list changed shape.
 func (d *DB) InsertTokenTransfer(network, txHash string, eventIdx int, t TokenTransfer) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	pkgPath, _ := TokenKeyParts(t.Token)
 	_, err := d.db.Exec(`

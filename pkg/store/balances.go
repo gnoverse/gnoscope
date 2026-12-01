@@ -99,8 +99,8 @@ func (d *DB) UpsertBalances(network string, rows []BalanceRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	tx, err := d.db.Begin()
 	if err != nil {
