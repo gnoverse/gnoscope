@@ -174,8 +174,11 @@ type addressDefiResponse struct {
 // `?limit=` (default 25, max 100) and `?offset=` page the history. Everything
 // else is over every leg regardless of the page, so turning a page never
 // changes a figure above the table.
+//
+// An absent ?network= means the default chain, resolved the way /api/prices
+// and /api/holders resolve it, so all three share one pricesFor key (#509).
 func (a *API) HandleAddressDefi(w http.ResponseWriter, r *http.Request) {
-	network := a.networkParam(r)
+	network := a.singleNetwork(r)
 	addr := r.PathValue("addr")
 	if network == "" {
 		jsonError(w, "balances are denominated per chain: select a network", 400)
