@@ -107,8 +107,12 @@ var assetPrices = &assetPriceCache{
 // A stale result is served in preference to an empty one: the response carries
 // computed_at, and a reader who can see the timestamp can judge an old price
 // for themselves.
+//
+// An absent ?network= means the default chain, as on /api/holders and the
+// address defi tab: all three read pricesFor, and resolving the parameter two
+// ways computed and cached the same quotes under "" and under networks[0] (#509).
 func (a *API) HandlePrices(w http.ResponseWriter, r *http.Request) {
-	network := a.networkParam(r)
+	network := a.singleNetwork(r)
 	res, err := a.pricesFor(r.Context(), network)
 	if res == nil {
 		res = &price.Result{Unavailable: "no price data"}
