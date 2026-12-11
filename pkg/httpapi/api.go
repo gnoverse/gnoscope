@@ -1063,6 +1063,10 @@ func (a *API) RegisterRoutes(serveMux *http.ServeMux) {
 	a.routes = nil
 	mux := routeRecorder{mux: serveMux, routes: &a.routes}
 
+	// Hidden operator page, registered on the bare mux so it stays out of
+	// /api/endpoints as well as the rail. See grants.go.
+	serveMux.HandleFunc("GET "+GrantsPath, a.HandleGrants)
+
 	mux.HandleFunc("GET /api/endpoints", a.HandleEndpoints)
 	mux.HandleFunc("GET /api/version", a.HandleVersion)
 	// The roll-up behind /cockpit and /widget. See cockpit.go: it joins what

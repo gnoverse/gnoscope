@@ -1,0 +1,687 @@
+package httpapi
+
+// The hidden /grants page: Gnome Tavern gas grants, next batch.
+//
+// For every address that published packages on the testnet it measures what
+// publishing its working packages cost, the grant that cost earns on the
+// 2026-12-11 rule (pkg/grants), what the address already received on mainnet
+// from the grant senders, and writes the gnokey script that pays the rest.
+//
+// Not in the rail or the NAV table on purpose: it is an operator's tool. It is
+// server-rendered with html/template, so nothing on-chain reaches the page
+// unescaped, and it needs no change to the SPA.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/gnoverse/gnoscope/pkg/grants"
+)
+
+// GrantsPath is the page's route.
+const GrantsPath = "/grants"
+
+const (
+	grantsSourceNetwork  = "onyx"     // where the realms were published
+	grantsPayNetwork     = "gnoland1" // where grants are paid
+	grantsMeasureTTL     = 30 * time.Minute
+	grantsMeasureTimeout = 15 * time.Minute
+	grantsConcurrency    = 8
+)
+
+// grantsDefaultSenders: the gnokey account the first batch was sent from on
+// 2026-12-11 (175 MsgSend, memo "Gnome Tavern gas grant"), funded from the
+// marketing Adena address, which is also listed in case it ever paid directly.
+var grantsDefaultSenders = []string{
+	"g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0",
+	"g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3",
+}
+
+const grantsDefaultFunder = "g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3"
+
+// grantMeasure is the per-package part that costs RPC round trips.
+type grantPkgMeasure struct {
+	Path       string
+	IsRealm    bool
+	Working    bool
+	Bytes      int64
+	GasUsed    int64
+	TxHash     string
+	CostUgnot  int64
+	ProbeError string
+}
+
+type grantCreator struct {
+	Addr      string
+	Packages  []grantPkgMeasure // counted packages only
+	CostUgnot int64
+	Balance   string // mainnet coin string, "" when unknown
+}
+
+type grantsSnapshot struct {
+	Creators       []grantCreator
+	Probes         int // RPC round trips the measurement made
+	Took           time.Duration
+	At             time.Time
+	GasPriceGas    int64
+	GasPriceUgnot  int64
+	StoragePrice   int64
+	StorageSource  string
+	LatestPackages int
+	AllPackages    int
+}
+
+type grantsJob struct {
+	mu      sync.Mutex
+	snap    *grantsSnapshot
+	running bool
+	lastErr string
+	done    atomic.Int64
+	total   atomic.Int64
+}
+
+var grantsState grantsJob
+
+// ensureGrants starts a measurement when there is none or it is stale.
+func (a *API) ensureGrants(force bool) {
+	g := &grantsState
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.running {
+		return
+	}
+	if !force && g.snap != nil && time.Since(g.snap.At) < grantsMeasureTTL {
+		return
+	}
+	g.running = true
+	g.done.Store(0)
+	g.total.Store(0)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), grantsMeasureTimeout)
+		defer cancel()
+		snap, err := a.measureGrants(ctx)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.running = false
+		if err != nil {
+			g.lastErr = err.Error()
+			log.Printf("grants: measurement failed: %v", err)
+			return
+		}
+		g.lastErr = ""
+		g.snap = snap
+		log.Printf("grants: measured %d creators, %d probes, %s", len(snap.Creators), snap.Probes, snap.Took.Round(time.Millisecond))
+	}()
+}
+
+var storageBytesRe = regexp.MustCompile(`storage:\s*(\d+)`)
+
+// parseQStorage reads the byte count out of vm/qstorage's
+// "storage: 1278609, deposit: 127860900".
+func parseQStorage(s string) (int64, bool) {
+	m := storageBytesRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	return n, err == nil
+}
+
+// parseGasPrice reads auth/gasprice, `{"gas":"1000","price":"1ugnot"}`.
+func parseGasPrice(s string) (gas, ugnot int64, ok bool) {
+	var v struct{ Gas, Price string }
+	if json.Unmarshal([]byte(s), &v) != nil {
+		return 0, 0, false
+	}
+	g, err1 := strconv.ParseInt(v.Gas, 10, 64)
+	p, err2 := strconv.ParseInt(strings.TrimSuffix(v.Price, "ugnot"), 10, 64)
+	if err1 != nil || err2 != nil || g <= 0 || !strings.HasSuffix(v.Price, "ugnot") {
+		return 0, 0, false
+	}
+	return g, p, true
+}
+
+// grantsProbe is swapped in tests.
+var grantsProbe = fetchABCIQuery
+
+func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
+	start := time.Now()
+	g := &grantsState
+	src := a.rpcURLFor(grantsSourceNetwork)
+	pay := a.rpcURLFor(grantsPayNetwork)
+	if src == "" {
+		return nil, fmt.Errorf("no verified RPC endpoint for %s", grantsSourceNetwork)
+	}
+	snap := &grantsSnapshot{GasPriceGas: 1000, GasPriceUgnot: 1}
+	var probes atomic.Int64
+	probe := func(rpc, path, data string) (string, error) {
+		probes.Add(1)
+		return grantsProbe(ctx, rpc, path, data)
+	}
+	if pay != "" {
+		if s, err := probe(pay, "auth/gasprice", ""); err == nil {
+			if gas, p, ok := parseGasPrice(s); ok {
+				snap.GasPriceGas, snap.GasPriceUgnot = gas, p
+			}
+		}
+	}
+	snap.StoragePrice, snap.StorageSource = a.storagePriceFor(ctx, grantsPayNetwork)
+
+	rows, err := a.db.GrantPackages(grantsSourceNetwork)
+	if err != nil {
+		return nil, err
+	}
+	snap.AllPackages = len(rows)
+	byPath := map[string]int{}
+	pk := make([]grants.Pkg, len(rows))
+	for i, r := range rows {
+		byPath[r.Path] = i
+		pk[i] = grants.Pkg{Path: r.Path, Creator: r.Creator, Height: r.Height, IsRealm: r.IsRealm}
+	}
+	latest := grants.Latest(pk)
+	snap.LatestPackages = len(latest)
+
+	// Pass 1: every latest realm, Render("") and storage.
+	measured := map[string]*grantPkgMeasure{}
+	var mu sync.Mutex
+	run := func(list []grants.Pkg, realm bool) error {
+		g.total.Add(int64(len(list)))
+		eg, ectx := errgroup.WithContext(ctx)
+		eg.SetLimit(grantsConcurrency)
+		for _, p := range list {
+			eg.Go(func() error {
+				defer g.done.Add(1)
+				if ectx.Err() != nil {
+					return ectx.Err()
+				}
+				m := &grantPkgMeasure{Path: p.Path, IsRealm: realm}
+				ok := true
+				if !realm {
+					// A package has no Render to call: existence is vm/qfile
+					// answering for its directory.
+					if _, err := probe(src, "vm/qfile", p.Path); err != nil {
+						ok, m.ProbeError = false, err.Error()
+					}
+				} else {
+					if _, err := probe(src, "vm/qrender", p.Path+":"); err != nil {
+						ok, m.ProbeError = false, err.Error()
+					}
+				}
+				if ok {
+					s, err := probe(src, "vm/qstorage", p.Path)
+					if b, parsed := parseQStorage(s); err == nil && parsed {
+						m.Bytes = b
+					} else if err != nil {
+						ok, m.ProbeError = false, err.Error()
+					}
+				}
+				m.Working = ok
+				mu.Lock()
+				measured[p.Path] = m
+				mu.Unlock()
+				return nil
+			})
+		}
+		return eg.Wait()
+	}
+	var realms []grants.Pkg
+	for _, p := range latest {
+		if p.IsRealm {
+			realms = append(realms, p)
+		}
+	}
+	if err := run(realms, true); err != nil {
+		return nil, err
+	}
+
+	// Pass 2: a latest p/ package counts when a working latest realm of the
+	// same creator imports it, and it exists (vm/qstorage answers).
+	latestByPath := map[string]grants.Pkg{}
+	for _, p := range latest {
+		latestByPath[p.Path] = p
+	}
+	wanted := map[string]bool{}
+	var libs []grants.Pkg
+	for _, p := range realms {
+		if !measured[p.Path].Working {
+			continue
+		}
+		for _, imp := range rows[byPath[p.Path]].Imports {
+			l, ok := latestByPath[imp]
+			if ok && !l.IsRealm && l.Creator == p.Creator && !wanted[imp] {
+				wanted[imp] = true
+				libs = append(libs, l)
+			}
+		}
+	}
+	if err := run(libs, false); err != nil {
+		return nil, err
+	}
+
+	// Roll up per creator. Gas is per transaction: charge each tx once.
+	by := map[string]*grantCreator{}
+	seenTx := map[string]bool{}
+	for _, p := range latest {
+		m := measured[p.Path]
+		if m == nil || !m.Working {
+			continue
+		}
+		r := rows[byPath[p.Path]]
+		m.TxHash = r.TxHash
+		if !seenTx[r.TxHash] {
+			seenTx[r.TxHash] = true
+			m.GasUsed = r.GasUsed
+		}
+		m.CostUgnot = m.GasUsed*snap.GasPriceUgnot/snap.GasPriceGas + m.Bytes*snap.StoragePrice
+		c := by[p.Creator]
+		if c == nil {
+			c = &grantCreator{Addr: p.Creator}
+			by[p.Creator] = c
+		}
+		c.Packages = append(c.Packages, *m)
+		c.CostUgnot += m.CostUgnot
+	}
+
+	// Mainnet balance per creator, for the page's balance column.
+	addrs := make([]string, 0, len(by))
+	for a := range by {
+		addrs = append(addrs, a)
+	}
+	sort.Strings(addrs)
+	if pay != "" {
+		g.total.Add(int64(len(addrs)))
+		eg, ectx := errgroup.WithContext(ctx)
+		eg.SetLimit(grantsConcurrency)
+		for _, addr := range addrs {
+			eg.Go(func() error {
+				defer g.done.Add(1)
+				probes.Add(1)
+				bal, err := fetchBalanceErr(ectx, addr, pay)
+				if err == nil {
+					mu.Lock()
+					by[addr].Balance = bal
+					mu.Unlock()
+				}
+				return nil
+			})
+		}
+		_ = eg.Wait()
+	}
+	for _, a := range addrs {
+		snap.Creators = append(snap.Creators, *by[a])
+	}
+	snap.Probes = int(probes.Load())
+	snap.At = time.Now()
+	snap.Took = time.Since(start)
+	return snap, nil
+}
+
+// grantRow is one line of the page.
+type grantRow struct {
+	Addr      string
+	Realms    []string
+	CostUgnot int64
+	Due       int64
+	Received  int64
+	Delta     int64
+	Balance   string
+}
+
+// grantRows applies the rule to a snapshot and what was received.
+func grantRows(snap *grantsSnapshot, received map[string]int64) []grantRow {
+	out := make([]grantRow, 0, len(snap.Creators))
+	for _, c := range snap.Creators {
+		r := grantRow{Addr: c.Addr, CostUgnot: c.CostUgnot, Received: received[c.Addr], Balance: c.Balance}
+		for _, p := range c.Packages {
+			r.Realms = append(r.Realms, p.Path)
+		}
+		r.Due = grants.Due(c.CostUgnot)
+		r.Delta = grants.Delta(r.Due, r.Received)
+		out = append(out, r)
+	}
+	return out
+}
+
+func sortGrantRows(rows []grantRow, key string, desc bool) {
+	less := func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		switch key {
+		case "realms":
+			if len(a.Realms) != len(b.Realms) {
+				return len(a.Realms) < len(b.Realms)
+			}
+		case "cost":
+			if a.CostUgnot != b.CostUgnot {
+				return a.CostUgnot < b.CostUgnot
+			}
+		case "due":
+			if a.Due != b.Due {
+				return a.Due < b.Due
+			}
+		case "received":
+			if a.Received != b.Received {
+				return a.Received < b.Received
+			}
+		case "delta":
+			if a.Delta != b.Delta {
+				return a.Delta < b.Delta
+			}
+		}
+		return a.Addr < b.Addr
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if desc {
+			return less(j, i)
+		}
+		return less(i, j)
+	})
+}
+
+// splitAddrs reads a list of addresses separated by commas, spaces or
+// newlines, keeping only valid ones.
+func splitAddrs(s string) (ok, bad []string) {
+	seen := map[string]bool{}
+	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\r' || r == '\t' }) {
+		if !grants.AddrRe.MatchString(f) {
+			bad = append(bad, f)
+			continue
+		}
+		if !seen[f] {
+			seen[f] = true
+			ok = append(ok, f)
+		}
+	}
+	return ok, bad
+}
+
+func gnotString(ugnot int64) string {
+	whole, frac := ugnot/grants.Ugnot, ugnot%grants.Ugnot
+	if frac < 0 {
+		frac = -frac
+	}
+	return fmt.Sprintf("%s.%02d", groupThousands(whole), frac/10_000)
+}
+
+func groupThousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	if neg {
+		return "-" + b.String()
+	}
+	return b.String()
+}
+
+type grantsView struct {
+	Running        bool
+	Done, Total    int64
+	Err            string
+	Snap           *grantsSnapshot
+	Rows           []grantRow
+	Sort           string
+	Desc           bool
+	Min            int64
+	SendersText    string
+	From           string
+	Funder         string
+	FormErrors     []string
+	TotalCost      int64
+	TotalDue       int64
+	TotalReceived  int64
+	TotalDelta     int64
+	PositiveDeltas int
+	Script         string
+	FundGnot       int64
+	Txs            int
+	Query          string
+	SourceNet      string
+	PayNet         string
+}
+
+// HandleGrants serves GET /grants. Query: sort, desc, min (GNOT), senders,
+// from, funder, refresh=1 to remeasure, format=sh for the script alone.
+func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	a.ensureGrants(q.Get("refresh") == "1")
+
+	g := &grantsState
+	g.mu.Lock()
+	v := grantsView{Running: g.running, Err: g.lastErr, Snap: g.snap, SourceNet: grantsSourceNetwork, PayNet: grantsPayNetwork}
+	g.mu.Unlock()
+	v.Done, v.Total = g.done.Load(), g.total.Load()
+
+	v.Sort = q.Get("sort")
+	if v.Sort == "" {
+		v.Sort, v.Desc = "delta", true
+	} else {
+		v.Desc = q.Get("desc") == "1"
+	}
+	v.Min, _ = strconv.ParseInt(q.Get("min"), 10, 64)
+	sendersText := q.Get("senders")
+	if !q.Has("senders") {
+		sendersText = strings.Join(grantsDefaultSenders, "\n")
+	}
+	senders, bad := splitAddrs(sendersText)
+	for _, b := range bad {
+		v.FormErrors = append(v.FormErrors, fmt.Sprintf("%q is not a gno address, ignored", b))
+	}
+	v.SendersText = strings.Join(senders, "\n")
+	v.From = strings.TrimSpace(q.Get("from"))
+	v.Funder = strings.TrimSpace(q.Get("funder"))
+	if !q.Has("funder") {
+		v.Funder = grantsDefaultFunder
+	}
+	// What the sending account already paid counts as received, so a page
+	// reloaded after a run never asks for the same grant twice.
+	if grants.AddrRe.MatchString(v.From) {
+		has := false
+		for _, s := range senders {
+			has = has || s == v.From
+		}
+		if !has {
+			senders = append(senders, v.From)
+		}
+	} else if v.From != "" {
+		v.FormErrors = append(v.FormErrors, "the sending address is not a gno address")
+	}
+
+	if v.Snap != nil {
+		received, err := a.db.GrantsReceived(grantsPayNetwork, senders)
+		if err != nil {
+			http.Error(w, "reading grant sends: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		all := grantRows(v.Snap, received)
+		var pay []grants.Payment
+		for _, row := range all {
+			v.TotalCost += row.CostUgnot
+			v.TotalDue += row.Due
+			v.TotalReceived += row.Received
+			v.TotalDelta += row.Delta
+			if row.Delta > 0 {
+				v.PositiveDeltas++
+				pay = append(pay, grants.Payment{Addr: row.Addr, Gnot: row.Delta})
+			}
+			if row.Delta >= v.Min {
+				v.Rows = append(v.Rows, row)
+			}
+		}
+		sortGrantRows(v.Rows, v.Sort, v.Desc)
+		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 {
+			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay}
+			if grants.AddrRe.MatchString(v.Funder) || v.Funder == "" {
+				s, err := grants.Script(plan)
+				if err != nil {
+					v.FormErrors = append(v.FormErrors, err.Error())
+				} else {
+					v.Script = s
+					v.FundGnot = plan.FundGnot()
+					_, b, _ := plan.Totals()
+					v.Txs = len(b)
+				}
+			} else {
+				v.FormErrors = append(v.FormErrors, "the funding address is not a gno address")
+			}
+		}
+	}
+
+	if q.Get("format") == "sh" {
+		if v.Script == "" {
+			http.Error(w, "no script: measurement not ready, no positive delta, or no valid from address", http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="gnome-tavern-grants.sh"`)
+		_, _ = w.Write([]byte(v.Script))
+		return
+	}
+
+	keep := r.URL.Query()
+	keep.Del("sort")
+	keep.Del("desc")
+	keep.Del("refresh")
+	keep.Del("format")
+	v.Query = keep.Encode()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Robots-Tag", "noindex")
+	if err := grantsTmpl.Execute(w, v); err != nil {
+		log.Printf("grants: render: %v", err)
+	}
+}
+
+var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
+	"gnot":  gnotString,
+	"num":   func(n int64) string { return groupThousands(n) },
+	"ugnot": func(n int64) string { return gnotString(n * grants.Ugnot) },
+	"pct": func(done, total int64) int64 {
+		if total == 0 {
+			return 0
+		}
+		return done * 100 / total
+	},
+	"sortLink": func(v grantsView, key string) string {
+		desc := "1"
+		if v.Sort == key && v.Desc {
+			desc = "0"
+		}
+		u := "?sort=" + key + "&desc=" + desc
+		if v.Query != "" {
+			u += "&" + v.Query
+		}
+		return u
+	},
+	"arrow": func(v grantsView, key string) string {
+		if v.Sort != key {
+			return ""
+		}
+		if v.Desc {
+			return " ▼"
+		}
+		return " ▲"
+	},
+	"secs": func(d time.Duration) string { return d.Round(100 * time.Millisecond).String() },
+}).Parse(grantsHTML))
+
+const grantsHTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+{{if .Running}}<meta http-equiv="refresh" content="5">{{end}}
+<title>Gas grants · gnoscope</title>
+<style>
+body{font:14px/1.45 system-ui,sans-serif;margin:24px;color:#1b1b1b;background:#fafafa}
+h1{font-size:20px;margin:0 0 4px} .muted{color:#666} a{color:#0b5cad}
+table{border-collapse:collapse;width:100%;margin-top:12px;background:#fff}
+th,td{padding:4px 8px;border-bottom:1px solid #e3e3e3;text-align:left;vertical-align:top}
+th a{text-decoration:none;color:inherit} td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.tiles{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
+.tile{background:#fff;border:1px solid #e3e3e3;padding:8px 12px;min-width:120px}
+.tile b{display:block;font-size:18px}
+form{background:#fff;border:1px solid #e3e3e3;padding:12px;margin:12px 0}
+label{display:block;margin:6px 0 2px;font-weight:600}
+input,textarea{font:13px ui-monospace,monospace;width:100%;max-width:560px;box-sizing:border-box}
+pre{background:#111;color:#eee;padding:12px;overflow:auto;max-height:480px;font-size:12px}
+.err{color:#a40000} small.p{display:block;color:#666;font:12px ui-monospace,monospace}
+@media (prefers-color-scheme:dark){body{background:#151515;color:#ddd}table,.tile,form{background:#1d1d1d;border-color:#333}th,td{border-color:#333}a{color:#7ab7ff}.muted,small.p{color:#999}}
+</style></head><body>
+<h1>Gnome Tavern gas grants: next batch</h1>
+<p class="muted">Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>. A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta is what is still owed, rounded up to 50.</p>
+{{if .Running}}<p>Measuring… {{.Done}} of {{.Total}} probes ({{pct .Done .Total}}%). This page refreshes itself.</p>{{end}}
+{{if .Err}}<p class="err">Last measurement failed: {{.Err}}</p>{{end}}
+{{with .Snap}}<p class="muted">Measured {{.At.UTC.Format "2006-01-02 15:04 UTC"}} in {{secs .Took}}, {{.Probes}} RPC probes, {{.LatestPackages}} latest of {{.AllPackages}} packages. Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}). <a href="?refresh=1">Measure again</a></p>{{end}}
+
+{{if .Snap}}
+<div class="tiles">
+<div class="tile">addresses<b>{{len .Snap.Creators}}</b></div>
+<div class="tile">cost, GNOT<b>{{gnot .TotalCost}}</b></div>
+<div class="tile">due, GNOT<b>{{num .TotalDue}}</b></div>
+<div class="tile">received, GNOT<b>{{gnot .TotalReceived}}</b></div>
+<div class="tile">delta, GNOT<b>{{num .TotalDelta}}</b></div>
+<div class="tile">positive deltas<b>{{.PositiveDeltas}}</b></div>
+</div>
+{{end}}
+
+<form method="get">
+<input type="hidden" name="sort" value="{{.Sort}}">{{if .Desc}}<input type="hidden" name="desc" value="1">{{end}}
+<label for="min">Show rows with a delta of at least (GNOT)</label>
+<input id="min" name="min" type="number" step="50" value="{{.Min}}">
+<label for="from">Sending gnokey address (signs the batch on {{.PayNet}})</label>
+<input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
+<label for="funder">Funded from (informational, in the script header)</label>
+<input id="funder" name="funder" value="{{.Funder}}">
+<label for="senders">Grant senders: sends from these to an address count as received (the sending address is added)</label>
+<textarea id="senders" name="senders" rows="3">{{.SendersText}}</textarea>
+<p><button type="submit">Update</button></p>
+{{range .FormErrors}}<p class="err">{{.}}</p>{{end}}
+</form>
+
+{{if .Script}}
+<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh">Download script</a></p>
+<pre>{{.Script}}</pre>
+{{else if .Snap}}<p class="muted">Fill in the sending gnokey address to get the script for every positive delta.</p>{{end}}
+
+{{if .Snap}}
+<table>
+<thead><tr>
+<th><a href="{{sortLink . "addr"}}">address{{arrow . "addr"}}</a></th>
+<th><a href="{{sortLink . "realms"}}">packages{{arrow . "realms"}}</a></th>
+<th class="n"><a href="{{sortLink . "cost"}}">cost, GNOT{{arrow . "cost"}}</a></th>
+<th class="n"><a href="{{sortLink . "due"}}">due{{arrow . "due"}}</a></th>
+<th class="n"><a href="{{sortLink . "received"}}">received{{arrow . "received"}}</a></th>
+<th class="n"><a href="{{sortLink . "delta"}}">delta{{arrow . "delta"}}</a></th>
+<th>mainnet balance</th>
+</tr></thead><tbody>
+{{range .Rows}}<tr>
+<td><a href="/address/{{.Addr}}?network={{$.SourceNet}}">{{.Addr}}</a><br><a class="muted" href="/address/{{.Addr}}?network={{$.PayNet}}">on {{$.PayNet}}</a></td>
+<td>{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}</td>
+<td class="n">{{gnot .CostUgnot}}</td>
+<td class="n">{{num .Due}}</td>
+<td class="n">{{gnot .Received}}</td>
+<td class="n"><b>{{num .Delta}}</b></td>
+<td>{{if .Balance}}{{.Balance}}{{else}}<span class="muted">unknown</span>{{end}}</td>
+</tr>{{else}}<tr><td colspan="7" class="muted">No address matches.</td></tr>{{end}}
+</tbody></table>
+{{end}}
+</body></html>
+`
