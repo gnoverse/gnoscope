@@ -60,9 +60,9 @@ func TestLatest(t *testing.T) {
 func TestGrantRule(t *testing.T) {
 	g := int64(Ugnot)
 	for _, tc := range []struct {
-		name          string
-		cost, recv    int64
-		due, delta    int64
+		name       string
+		cost, recv int64
+		due, delta int64
 	}{
 		{"nothing spent still gets the minimum", 0, 0, 50, 50},
 		{"under 50", 12 * g, 0, 50, 50},

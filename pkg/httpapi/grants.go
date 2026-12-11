@@ -43,10 +43,12 @@ const (
 )
 
 // grantsDefaultSenders: the gnokey account the first batch was sent from on
-// 2026-12-11 (175 MsgSend, memo "Gnome Tavern gas grant"), funded from the
-// marketing Adena address, which is also listed in case it ever paid directly.
+// 2026-12-11, found by memo "Gnome Tavern gas grant" on the mainnet indexer:
+// two txs at heights 2209208 (100 MsgSend, 5,400 GNOT) and 2209211 (75,
+// 4,250 GNOT). Then the marketing Adena address that funded it, listed in
+// case it ever paid directly.
 var grantsDefaultSenders = []string{
-	"g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0",
+	"g1vtq652dk2tdznznxdn0m9jsmuruq0wlvtqfhz8",
 	"g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3",
 }
 

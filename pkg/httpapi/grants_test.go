@@ -19,7 +19,7 @@ import (
 const (
 	grantA      = "g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg"
 	grantB      = "g17dvvky49vjqj6a4cjhwcvzctteqjm9stee000h"
-	grantSender = "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+	grantSender = "g1vtq652dk2tdznznxdn0m9jsmuruq0wlvtqfhz8"
 	grantFrom   = "g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3"
 )
 
