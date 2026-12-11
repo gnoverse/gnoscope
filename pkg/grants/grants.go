@@ -1,0 +1,291 @@
+// Package grants holds the arithmetic behind the hidden /grants page: which of
+// a creator's packages count, what a grant is, and the bash script that pays
+// the next batch with gnokey.
+//
+// The rule was set on a call on 2026-12-11 for the Gnome Tavern gas grants:
+// one grant per address, the smallest multiple of 50 GNOT above the summed
+// deploy cost, 50 minimum, and later needs paid as the difference in steps of
+// 50. The script reproduces the one the first batch was sent with.
+package grants
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// Step is the grant granularity and minimum, in GNOT.
+const Step = 50
+
+// Ugnot per GNOT.
+const Ugnot = 1_000_000
+
+// BatchSize is the number of MsgSend per transaction.
+const BatchSize = 100
+
+// MarginGnot stays on the sending account on top of grants and fees.
+const MarginGnot = 1
+
+// Memo is carried by every grant transaction.
+const Memo = "Gnome Tavern gas grant"
+
+// AddrRe matches a gno address.
+var AddrRe = regexp.MustCompile(`^g1[02-9ac-hj-np-z]{38}$`)
+
+// versionRe finds a trailing version: a whole `/vN` segment, or a `vN`,
+// `_vN` or `-vN` suffix on the last segment.
+var versionRe = regexp.MustCompile(`^(.*?)(/|[_-]?)v(\d+)$`)
+
+// SplitVersion returns the path without its trailing version and the version,
+// -1 when there is none. `gno.land/r/a/x/v2` and `gno.land/r/a/xv2` both group
+// under their unversioned base, so the highest one is the one that counts.
+func SplitVersion(path string) (base string, version int) {
+	m := versionRe.FindStringSubmatch(path)
+	if m == nil || m[1] == "" || strings.HasSuffix(m[1], "/") {
+		return path, -1
+	}
+	n, err := strconv.Atoi(m[3])
+	if err != nil {
+		return path, -1
+	}
+	return m[1], n
+}
+
+// Pkg is one published package as the page sees it.
+type Pkg struct {
+	Path    string
+	Creator string
+	Height  int64
+	IsRealm bool
+}
+
+// Latest keeps, per creator and unversioned base, the highest version; a tie
+// goes to the later height. Input order does not matter; output keeps the
+// input order of the survivors.
+func Latest(pkgs []Pkg) []Pkg {
+	type key struct{ creator, base string }
+	best := map[key]int{}
+	for i, p := range pkgs {
+		base, v := SplitVersion(p.Path)
+		k := key{p.Creator, base}
+		j, ok := best[k]
+		if !ok {
+			best[k] = i
+			continue
+		}
+		_, bv := SplitVersion(pkgs[j].Path)
+		if v > bv || (v == bv && p.Height > pkgs[j].Height) {
+			best[k] = i
+		}
+	}
+	keep := make(map[int]bool, len(best))
+	for _, i := range best {
+		keep[i] = true
+	}
+	out := make([]Pkg, 0, len(best))
+	for i, p := range pkgs {
+		if keep[i] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Due is the grant an address is owed for a cost in ugnot, in GNOT:
+// max(50, ceil(cost/50 GNOT)*50).
+func Due(costUgnot int64) int64 {
+	step := int64(Step * Ugnot)
+	n := (costUgnot + step - 1) / step
+	if n < 1 {
+		n = 1
+	}
+	return n * Step
+}
+
+// Delta is what is still owed, in GNOT: due minus received, rounded up to a
+// multiple of 50 when positive, zero otherwise.
+func Delta(dueGnot, receivedUgnot int64) int64 {
+	owed := dueGnot*Ugnot - receivedUgnot
+	if owed <= 0 {
+		return 0
+	}
+	step := int64(Step * Ugnot)
+	return (owed + step - 1) / step * Step
+}
+
+// Gas is the gas wanted for a transaction of n MsgSend, measured by
+// simulation on gnoland-1 (2026-12-11): about 930,000 plus 309,000 per send,
+// with 15% headroom.
+func Gas(n int) int64 { return (930_000 + 309_000*int64(n)) * 115 / 100 }
+
+// Fee is the fee in ugnot for a gas amount: 1.5x the chain's 1 ugnot per
+// 1,000 gas, plus one so integer division never undershoots. Same integer
+// expression the script evaluates.
+func Fee(gas int64) int64 { return gas*15/10000 + 1 }
+
+// Payment is one line of the script.
+type Payment struct {
+	Addr string
+	Gnot int64
+}
+
+// Plan is everything the script states up front.
+type Plan struct {
+	From     string // the gnokey account that signs
+	Funder   string // where From is funded from, informational
+	Payments []Payment
+	Remote   string
+	Chain    string
+}
+
+// Totals returns grants in GNOT, the batch sizes and fees in ugnot.
+func (p Plan) Totals() (total int64, batches []int, feeUgnot int64) {
+	for _, x := range p.Payments {
+		total += x.Gnot
+	}
+	for i := 0; i < len(p.Payments); i += BatchSize {
+		n := min(BatchSize, len(p.Payments)-i)
+		batches = append(batches, n)
+		feeUgnot += Fee(Gas(n))
+	}
+	return total, batches, feeUgnot
+}
+
+// FundGnot is what to send to From before running: grants plus fees plus the
+// margin, rounded up to a whole GNOT.
+func (p Plan) FundGnot() int64 {
+	total, _, fee := p.Totals()
+	return total + (fee+Ugnot-1)/Ugnot + MarginGnot
+}
+
+// ListID names a payment list, so its state directory is its own: a rerun of
+// the same script skips what it already sent, and the next batch, a different
+// list, starts clean instead of finding the last one's done markers.
+func (p Plan) ListID() string {
+	h := sha256.New()
+	for _, x := range p.Payments {
+		fmt.Fprintf(h, "%s %d\n", x.Addr, x.Gnot)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+// Script renders the bash script. Addresses are validated here and anything
+// that is not a gno address is refused: the output is pasted into a shell.
+func Script(p Plan) (string, error) {
+	if !AddrRe.MatchString(p.From) {
+		return "", fmt.Errorf("sending address %q is not a gno address", p.From)
+	}
+	if p.Funder != "" && !AddrRe.MatchString(p.Funder) {
+		return "", fmt.Errorf("funding address %q is not a gno address", p.Funder)
+	}
+	if len(p.Payments) == 0 {
+		return "", fmt.Errorf("nothing to pay")
+	}
+	for _, x := range p.Payments {
+		if !AddrRe.MatchString(x.Addr) || x.Gnot <= 0 {
+			return "", fmt.Errorf("bad payment %q %d", x.Addr, x.Gnot)
+		}
+	}
+	remote, chain := p.Remote, p.Chain
+	if remote == "" {
+		remote = "https://rpc.gno.land:443"
+	}
+	if chain == "" {
+		chain = "gnoland-1"
+	}
+	funder := p.Funder
+	if funder == "" {
+		funder = "the Adena wallet"
+	}
+	total, batches, fee := p.Totals()
+	var list strings.Builder
+	for _, x := range p.Payments {
+		fmt.Fprintf(&list, "%s %d\n", x.Addr, x.Gnot)
+	}
+	r := strings.NewReplacer(
+		"@N@", strconv.Itoa(len(p.Payments)),
+		"@TOTAL@", strconv.FormatInt(total, 10),
+		"@FROM@", p.From,
+		"@FUNDER@", funder,
+		"@REMOTE@", remote,
+		"@CHAIN@", chain,
+		"@BATCH@", strconv.Itoa(BatchSize),
+		"@NEED@", strconv.FormatInt(total*Ugnot+fee, 10),
+		"@TXS@", strconv.Itoa(len(batches)),
+		"@FUND@", strconv.FormatInt(p.FundGnot(), 10),
+		"@LISTID@", p.ListID(),
+		"@MEMO@", Memo,
+		"@LIST@", list.String(),
+	)
+	return r.Replace(scriptTemplate), nil
+}
+
+// scriptTemplate is the first batch's script (ref test2.sh, rendered from
+// the artifact's generator) with two changes: the payments are deltas, and
+// the state directory is keyed by the list as well as the sender.
+const scriptTemplate = `#!/usr/bin/env bash
+# Gnome Tavern gas grants, next batch: what each address is still owed.
+# @N@ payments, @TOTAL@ GNOT, @TXS@ transactions, from @FROM@ on @CHAIN@,
+# funded from @FUNDER@: send @FUND@ GNOT to @FROM@ first.
+# A grant is the smallest multiple of 50 GNOT above the summed measured deploy cost of the
+# address's working realms, 50 minimum; this pays the difference with what was already
+# received, in steps of 50.
+set -euo pipefail
+KEY="${KEY:?set KEY to the gnokey key name}"
+FROM="@FROM@"
+REMOTE="@REMOTE@"
+CHAIN="@CHAIN@"
+BATCH=@BATCH@
+NEED_UGNOT=@NEED@
+STATE="${HOME}/.gnome-tavern-grants/${FROM}/@LISTID@"
+mkdir -p "$STATE"
+cat > "$STATE/list.txt" <<'LIST'
+@LIST@LIST
+
+addr="$(gnokey list | awk -v k="$KEY" '$2 == k { for (i = 1; i <= NF; i++) if ($i ~ /^g1/) print $i }' | head -1)"
+if [ "$addr" != "$FROM" ]; then echo "Key '$KEY' is '$addr', expected $FROM." >&2; exit 1; fi
+
+balance() { gnokey query "bank/balances/$FROM" -remote "$REMOTE" | grep -o '[0-9][0-9]*ugnot' | head -1 | tr -d 'ugnot'; }
+have="$(balance)"; have="${have:-0}"
+n="$(grep -c . "$STATE/list.txt")"
+total="$(awk '{ s += $2 } END { print s }' "$STATE/list.txt")"
+echo "Balance of $FROM: $(( have / 1000000 )) GNOT. Needed for grants and fees: $(( NEED_UGNOT / 1000000 + 1 )) GNOT."
+if ls "$STATE"/done-* >/dev/null 2>&1; then echo "Finished batches found: $(ls "$STATE" | grep -c '^done-'), they will be skipped."
+elif [ "$have" -lt "$NEED_UGNOT" ]; then echo "Not enough GNOT yet: send @FUND@ GNOT to $FROM first." >&2; exit 1; fi
+echo "About to send $total GNOT in $n payments, in batches of $BATCH."
+read -r -p "Type yes to continue: " ok
+[ "$ok" = "yes" ] || { echo "Stopped, nothing sent."; exit 1; }
+
+acct="$(gnokey query "auth/accounts/$FROM" -remote "$REMOTE")"
+num="$(printf '%s' "$acct" | grep -o '"account_number": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+seq="$(printf '%s' "$acct" | grep -o '"sequence": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+echo "Account number $num, sequence $seq."
+
+rm -f "$STATE"/batch-??
+split -l "$BATCH" -d "$STATE/list.txt" "$STATE/batch-"
+for f in "$STATE"/batch-??; do
+  b="$(basename "$f")"
+  if [ -e "$STATE/done-$b" ]; then echo "$b already sent: $(cat "$STATE/done-$b")"; continue; fi
+  count="$(grep -c . "$f")"
+  gas=$(( (930000 + 309000 * count) * 115 / 100 ))
+  fee=$(( gas * 15 / 10000 + 1 ))
+  awk -v from="$FROM" -v gas="$gas" -v fee="$fee" '
+    BEGIN { printf "{\"msg\":[" }
+    { printf "%s{\"@type\":\"/bank.MsgSend\",\"from_address\":\"%s\",\"to_address\":\"%s\",\"amount\":\"%d000000ugnot\"}", (NR > 1 ? "," : ""), from, $1, $2 }
+    END { printf "],\"fee\":{\"gas_wanted\":\"%d\",\"gas_fee\":\"%dugnot\"},\"signatures\":null,\"memo\":\"@MEMO@\"}\n", gas, fee }
+  ' "$f" > "$f.json"
+  echo "$b: $count payments, gas $gas, fee $fee ugnot, sequence $seq."
+  gnokey sign -tx-path "$f.json" -chainid "$CHAIN" -account-number "$num" -account-sequence "$seq" "$KEY"
+  gnokey broadcast -dry-run -remote "$REMOTE" "$f.json"
+  out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"
+  echo "$out"
+  hash="$(printf '%s' "$out" | awk '/TX HASH/ { print $3 }')"
+  echo "${hash:-broadcast, hash not printed}" > "$STATE/done-$b"
+  seq=$(( seq + 1 ))
+done
+echo "Done. Transactions:"; for d in "$STATE"/done-*; do echo "  $(basename "$d"): $(cat "$d")"; done
+echo "Balance left on $FROM: $(( $(balance) / 1000000 )) GNOT."
+`

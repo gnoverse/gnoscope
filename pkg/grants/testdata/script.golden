@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Gnome Tavern gas grants, next batch: what each address is still owed.
+# 2 payments, 150 GNOT, 1 transactions, from g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0 on gnoland-1,
+# funded from g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3: send 152 GNOT to g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0 first.
+# A grant is the smallest multiple of 50 GNOT above the summed measured deploy cost of the
+# address's working realms, 50 minimum; this pays the difference with what was already
+# received, in steps of 50.
+set -euo pipefail
+KEY="${KEY:?set KEY to the gnokey key name}"
+FROM="g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+REMOTE="https://rpc.gno.land:443"
+CHAIN="gnoland-1"
+BATCH=100
+NEED_UGNOT=150002671
+STATE="${HOME}/.gnome-tavern-grants/${FROM}/787eb5d42693"
+mkdir -p "$STATE"
+cat > "$STATE/list.txt" <<'LIST'
+g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg 50
+g17dvvky49vjqj6a4cjhwcvzctteqjm9stee000h 100
+LIST
+
+addr="$(gnokey list | awk -v k="$KEY" '$2 == k { for (i = 1; i <= NF; i++) if ($i ~ /^g1/) print $i }' | head -1)"
+if [ "$addr" != "$FROM" ]; then echo "Key '$KEY' is '$addr', expected $FROM." >&2; exit 1; fi
+
+balance() { gnokey query "bank/balances/$FROM" -remote "$REMOTE" | grep -o '[0-9][0-9]*ugnot' | head -1 | tr -d 'ugnot'; }
+have="$(balance)"; have="${have:-0}"
+n="$(grep -c . "$STATE/list.txt")"
+total="$(awk '{ s += $2 } END { print s }' "$STATE/list.txt")"
+echo "Balance of $FROM: $(( have / 1000000 )) GNOT. Needed for grants and fees: $(( NEED_UGNOT / 1000000 + 1 )) GNOT."
+if ls "$STATE"/done-* >/dev/null 2>&1; then echo "Finished batches found: $(ls "$STATE" | grep -c '^done-'), they will be skipped."
+elif [ "$have" -lt "$NEED_UGNOT" ]; then echo "Not enough GNOT yet: send 152 GNOT to $FROM first." >&2; exit 1; fi
+echo "About to send $total GNOT in $n payments, in batches of $BATCH."
+read -r -p "Type yes to continue: " ok
+[ "$ok" = "yes" ] || { echo "Stopped, nothing sent."; exit 1; }
+
+acct="$(gnokey query "auth/accounts/$FROM" -remote "$REMOTE")"
+num="$(printf '%s' "$acct" | grep -o '"account_number": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+seq="$(printf '%s' "$acct" | grep -o '"sequence": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+echo "Account number $num, sequence $seq."
+
+rm -f "$STATE"/batch-??
+split -l "$BATCH" -d "$STATE/list.txt" "$STATE/batch-"
+for f in "$STATE"/batch-??; do
+  b="$(basename "$f")"
+  if [ -e "$STATE/done-$b" ]; then echo "$b already sent: $(cat "$STATE/done-$b")"; continue; fi
+  count="$(grep -c . "$f")"
+  gas=$(( (930000 + 309000 * count) * 115 / 100 ))
+  fee=$(( gas * 15 / 10000 + 1 ))
+  awk -v from="$FROM" -v gas="$gas" -v fee="$fee" '
+    BEGIN { printf "{\"msg\":[" }
+    { printf "%s{\"@type\":\"/bank.MsgSend\",\"from_address\":\"%s\",\"to_address\":\"%s\",\"amount\":\"%d000000ugnot\"}", (NR > 1 ? "," : ""), from, $1, $2 }
+    END { printf "],\"fee\":{\"gas_wanted\":\"%d\",\"gas_fee\":\"%dugnot\"},\"signatures\":null,\"memo\":\"Gnome Tavern gas grant\"}\n", gas, fee }
+  ' "$f" > "$f.json"
+  echo "$b: $count payments, gas $gas, fee $fee ugnot, sequence $seq."
+  gnokey sign -tx-path "$f.json" -chainid "$CHAIN" -account-number "$num" -account-sequence "$seq" "$KEY"
+  gnokey broadcast -dry-run -remote "$REMOTE" "$f.json"
+  out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"
+  echo "$out"
+  hash="$(printf '%s' "$out" | awk '/TX HASH/ { print $3 }')"
+  echo "${hash:-broadcast, hash not printed}" > "$STATE/done-$b"
+  seq=$(( seq + 1 ))
+done
+echo "Done. Transactions:"; for d in "$STATE"/done-*; do echo "  $(basename "$d"): $(cat "$d")"; done
+echo "Balance left on $FROM: $(( $(balance) / 1000000 )) GNOT."
