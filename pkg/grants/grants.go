@@ -302,20 +302,21 @@ for f in "$STATE"/batch-??; do
   b="$(basename "$f")"
   if [ -e "$STATE/done-$b" ]; then echo "$b already sent: $(cat "$STATE/done-$b")"; continue; fi
   # pending-$b holds the sequence $b was signed with, written before its
-  # broadcast. A broadcast can time out while the tx still commits. The
-  # account sequence only moves past that number if a tx signed with it
-  # landed, so the chain says whether $b was paid. A rerun re-signs with the
-  # same sequence, so at most one of the two copies can ever commit.
+  # broadcast. A broadcast can time out while the tx still commits. If the
+  # account is still at that sequence, nothing signed with it landed: re-sign
+  # $b with the same sequence, so at most one of the two copies can commit.
+  # If the account moved past it, some tx with that sequence landed, but not
+  # necessarily $b: a late batch of another list, or of an earlier run, can
+  # take the same sequence. Never infer "landed" from that; stop and let the
+  # page decide from the chain's indexed sends.
   if [ -e "$STATE/pending-$b" ]; then
     psent="$(cat "$STATE/pending-$b")"
     case "$psent" in ''|*[!0-9]*) echo "$STATE/pending-$b is not a sequence number: '$psent'. Check $FROM by hand." >&2; exit 1;; esac
-    if [ "$seq" -gt "$psent" ]; then
-      echo "$b: broadcast earlier with sequence $psent, account now at $seq: it landed, marking it done."
-      echo "landed with sequence $psent, hash not recorded (broadcast timed out)" > "$STATE/done-$b"
-      rm -f "$STATE/pending-$b"
-      continue
+    if [ "$seq" -ne "$psent" ]; then
+      echo "$b was broadcast earlier with sequence $psent and $FROM is now at sequence $seq. $b may or may not have landed: another transaction can have taken that sequence. Nothing sent. Reload /grants: the page checks the chain and builds a new list from what was actually paid. Discard this script." >&2
+      exit 1
     fi
-    echo "$b: broadcast earlier with sequence $psent did not land (account still at $seq), signing it again."
+    echo "$b: broadcast earlier with sequence $psent did not land (account still at $seq), signing it again with the same sequence."
   fi
   count="$(grep -c . "$f")"
   gas=$(( (930000 + 309000 * count) * 115 / 100 ))
@@ -327,7 +328,10 @@ for f in "$STATE"/batch-??; do
   ' "$f" > "$f.json"
   echo "$b: $count payments, gas $gas, fee $fee ugnot, sequence $seq."
   gnokey sign -tx-path "$f.json" -chainid "$CHAIN" -account-number "$num" -account-sequence "$seq" "$KEY"
-  gnokey broadcast -dry-run -remote "$REMOTE" "$f.json"
+  # The dry-run simulates without checking signatures or the sequence: it
+  # catches a bad gas or fee estimate, and proves nothing about whether this
+  # tx can land or has landed. Only the chain's account sequence counts.
+  gnokey broadcast -dry-run -remote "$REMOTE" "$f.json" || { echo "$b: simulation failed (gas or fee), nothing broadcast." >&2; exit 1; }
   echo "$seq" > "$STATE/pending-$b"
   out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"
   echo "$out"

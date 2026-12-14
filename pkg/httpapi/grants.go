@@ -795,6 +795,17 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 		v.IndexStale = grantsIndexStale(v.IndexedHeight, v.ChainHead)
+		// The indexed height is the highest stored row, which a failed send
+		// write below it does not lower. The sync leaves a re-walk floor
+		// until a clean walk has fetched that height again.
+		floor, hasFloor, err := a.db.CallsRewalkFloor(grantsPayNetwork)
+		if err != nil {
+			http.Error(w, "reading the send index re-walk floor: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if hasFloor && v.IndexStale == "" {
+			v.IndexStale = fmt.Sprintf("the send index failed to store a send or memo above height %d and has not re-read it yet", floor)
+		}
 
 		// A batch can land after the index was read, or after this page was
 		// loaded: a lag inside grantsMaxIndexLag still misses it, and the next

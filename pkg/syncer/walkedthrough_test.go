@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/gnoverse/gnoscope/pkg/indexer"
@@ -64,6 +65,80 @@ func TestCallsWalkedThroughCursor(t *testing.T) {
 			}
 			if got != tc.want || ok != tc.wantOK {
 				t.Errorf("cursor = %d, %v; want %d, %v", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+// A send or memo write that fails below a later row that succeeded leaves a
+// re-walk floor: the next walk starts below the failed height instead of the
+// highest stored row, and the floor goes only once a clean walk passed it.
+func TestCallsRewalkFloor(t *testing.T) {
+	const when = "2026-12-11T10:00:00Z"
+	for _, tc := range []struct {
+		name      string
+		table     string // table whose inserts fail at failAt on the first walk
+		failAt    int
+		priorFlr  int  // 0: no floor stored before the first walk
+		fixed     bool // the failure is gone for the second walk
+		wantFloor int  // after the first walk
+		wantAfter bool // a floor still exists after the second walk
+	}{
+		{"send at 100 fails, 200 stored: floor 99, refetched and cleared", "bank_sends", 100, 0, true, 99, false},
+		{"memo at 100 fails, 200 stored: floor 99, refetched and cleared", "tx_memos", 100, 0, true, 99, false},
+		{"send at 200 fails: a lower prior floor is kept", "bank_sends", 200, 50, true, 50, false},
+		{"still failing: floor kept", "bank_sends", 100, 0, false, 99, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sy, fake, db := newTestSyncer(t, "gnoland1")
+			for _, h := range []int{100, 200} {
+				send := indexer.Send(h, when, "g1from", "g1to", "1ugnot")
+				send.Memo = "Gnome Tavern gas grant"
+				fake.Add(send)
+			}
+			fake.SetLatestHeight(300)
+			if tc.priorFlr > 0 {
+				if err := db.LowerCallsRewalkFloor("gnoland1", tc.priorFlr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			trigger := `CREATE TRIGGER fail_once BEFORE INSERT ON ` + tc.table +
+				` WHEN NEW.block_height = ` + strconv.Itoa(tc.failAt) + ` BEGIN SELECT RAISE(ABORT, 'disk full'); END`
+			if _, err := db.SQL().Exec(trigger); err != nil {
+				t.Fatal(err)
+			}
+			if err := sy.syncCalls(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			floor, ok, err := db.CallsRewalkFloor("gnoland1")
+			if err != nil || !ok || floor != tc.wantFloor {
+				t.Fatalf("floor after the failed walk = %d, %v, %v; want %d", floor, ok, err, tc.wantFloor)
+			}
+			if h, _ := db.LastCallOrSendHeight(context.Background(), "gnoland1"); tc.failAt == 100 && (h == nil || *h != 200) {
+				t.Fatalf("last stored height = %v, want 200: the case needs a stored row above the failed one", h)
+			}
+			if tc.fixed {
+				if _, err := db.SQL().Exec(`DROP TRIGGER fail_once`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := sy.syncCalls(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, _ := db.CallsRewalkFloor("gnoland1"); ok != tc.wantAfter {
+				t.Errorf("floor after the second walk present = %v, want %v", ok, tc.wantAfter)
+			}
+			var n int
+			q := `SELECT COUNT(*) FROM ` + tc.table + ` WHERE block_height = ?`
+			if err := db.SQL().QueryRow(q, tc.failAt).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fixed && n != 1 {
+				t.Errorf("%s rows at %d after the re-walk = %d, want 1: the failed row was never fetched again", tc.table, tc.failAt, n)
+			}
+			_, walked, _ := db.CallsWalkedThrough("gnoland1")
+			if walked != tc.fixed {
+				t.Errorf("walked-through cursor set = %v, want %v", walked, tc.fixed)
 			}
 		})
 	}

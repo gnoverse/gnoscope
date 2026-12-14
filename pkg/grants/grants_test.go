@@ -159,18 +159,16 @@ func TestScriptRefuses(t *testing.T) {
 }
 
 // A broadcast can time out while its tx commits. The script must write
-// pending-$b with the signing sequence before broadcasting, and a rerun must
-// mark that batch done when the chain's sequence moved past it, instead of
-// signing and paying it again.
+// pending-$b with the signing sequence before broadcasting. A rerun re-signs
+// it with that sequence when the chain is still there, and otherwise stops:
+// a moved sequence does not prove $b landed, another tx can have taken it.
 func TestScriptPendingTemplate(t *testing.T) {
 	for _, want := range []string{
 		`echo "$seq" > "$STATE/pending-$b"
   out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"`,
 		`if [ -e "$STATE/pending-$b" ]; then`,
-		`if [ "$seq" -gt "$psent" ]; then`,
-		`> "$STATE/done-$b"
-      rm -f "$STATE/pending-$b"
-      continue`,
+		`if [ "$seq" -ne "$psent" ]; then`,
+		`may or may not have landed`,
 		`case "$seq" in ''|*[!0-9]*)`,
 	} {
 		if !strings.Contains(scriptTemplate, want) {
@@ -185,6 +183,11 @@ func TestScriptPendingTemplate(t *testing.T) {
 	}
 	if strings.Index(tpl, `> "$STATE/pending-$b"`) > strings.Index(tpl, `out="$(gnokey broadcast -remote`) {
 		t.Error("pending written after the broadcast")
+	}
+	// done-$b is written only after this run's own broadcast answered:
+	// never inferred from a moved sequence.
+	if n := strings.Count(tpl, `> "$STATE/done-$b"`); n != 1 {
+		t.Errorf("done-$b written in %d places, want only after a successful broadcast", n)
 	}
 }
 
@@ -227,11 +230,15 @@ func TestScriptPendingRerun(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		first      string // broadcast mode of the first run
+		bumpAfter  bool   // another tx takes the pending sequence between the runs
+		rerunOK    bool
 		broadcasts int    // real broadcasts after both runs
 		signed     string // sequences signed with, in order
 	}{
-		{"timed out but landed: rerun marks done, no second payment", "late", 1, "5\n"},
-		{"timed out and lost: rerun re-signs with the same sequence", "lost", 2, "5\n5\n"},
+		// The chain cannot say whose tx took sequence 5: stop, pay nothing.
+		{"timed out but landed: rerun stops, no second payment", "late", false, false, 1, "5\n"},
+		{"lost, another tx took the sequence: rerun stops, pays nothing", "lost", true, false, 1, "5\n"},
+		{"timed out and lost: rerun re-signs with the same sequence", "lost", false, true, 2, "5\n5\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -240,16 +247,16 @@ func TestScriptPendingRerun(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(bin, "gnokey"), []byte(fakeGnokey), 0o755))
 			must(t, os.WriteFile(filepath.Join(dir, "script.sh"), []byte(sh), 0o755))
 			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("5\n"), 0o644))
-			run := func(mode string) error {
+			run := func(mode string) (string, error) {
 				must(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(mode), 0o644))
 				cmd := exec.Command(bash, filepath.Join(dir, "script.sh"))
 				cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + dir, "KEY=grants", "FAKE_DIR=" + dir, "FAKE_FROM=" + from}
 				cmd.Stdin = strings.NewReader("yes\n")
 				out, err := cmd.CombinedOutput()
 				t.Logf("%s run:\n%s", mode, out)
-				return err
+				return string(out), err
 			}
-			if err := run(tc.first); err == nil {
+			if _, err := run(tc.first); err == nil {
 				t.Fatal("first run: a timed-out broadcast did not stop the script")
 			}
 			state := filepath.Join(dir, ".gnome-tavern-grants", from)
@@ -260,8 +267,15 @@ func TestScriptPendingRerun(t *testing.T) {
 			if b, _ := os.ReadFile(pend[0]); strings.TrimSpace(string(b)) != "5" {
 				t.Errorf("pending marker = %q, want the signing sequence 5", b)
 			}
-			if err := run("ok"); err != nil {
-				t.Fatalf("rerun failed: %v", err)
+			if tc.bumpAfter {
+				must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("6\n"), 0o644))
+			}
+			out, err := run("ok")
+			if (err == nil) != tc.rerunOK {
+				t.Fatalf("rerun err = %v, want ok = %v", err, tc.rerunOK)
+			}
+			if !tc.rerunOK && !strings.Contains(out, "may or may not have landed") {
+				t.Error("rerun stopped without saying the batch may or may not have landed")
 			}
 			b, _ := os.ReadFile(filepath.Join(dir, "broadcasts"))
 			if n := strings.Count(string(b), "x"); n != tc.broadcasts {
@@ -270,11 +284,13 @@ func TestScriptPendingRerun(t *testing.T) {
 			if s, _ := os.ReadFile(filepath.Join(dir, "signed")); string(s) != tc.signed {
 				t.Errorf("signed with sequences %q, want %q", s, tc.signed)
 			}
-			if p, _ := filepath.Glob(filepath.Join(state, "*", "pending-*")); len(p) != 0 {
-				t.Errorf("pending markers left after the rerun: %v", p)
+			p, _ := filepath.Glob(filepath.Join(state, "*", "pending-*"))
+			d, _ := filepath.Glob(filepath.Join(state, "*", "done-batch-00"))
+			if tc.rerunOK && (len(p) != 0 || len(d) != 1) {
+				t.Errorf("after a good rerun: pending %v, done %v; want none pending, batch-00 done", p, d)
 			}
-			if d, _ := filepath.Glob(filepath.Join(state, "*", "done-batch-00")); len(d) != 1 {
-				t.Error("batch not marked done after the rerun")
+			if !tc.rerunOK && (len(p) != 1 || len(d) != 0) {
+				t.Errorf("after a stopped rerun: pending %v, done %v; want the marker kept, nothing done", p, d)
 			}
 		})
 	}
@@ -309,7 +325,7 @@ func TestScriptStaleSequence(t *testing.T) {
 		{"fresh dir, chain behind the pinned sequence: stale", "4", "ok", false, false, false, false, 0},
 		{"fresh dir, chain at the pinned sequence: pays", "5", "ok", false, true, false, false, 1},
 		{"pending landed, then another tx: stale on resume", "5", "late", true, false, true, false, 1},
-		{"pending landed, nothing else: resume marks done", "5", "late", false, false, true, true, 1},
+		{"pending landed, nothing else: resume stops, may or may not have landed", "5", "late", false, false, true, false, 1},
 		{"all done, rerun: nothing signed again", "5", "ok", false, true, true, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -346,7 +362,7 @@ func TestScriptStaleSequence(t *testing.T) {
 				if (err == nil) != tc.rerunOK {
 					t.Fatalf("rerun err = %v, want ok = %v", err, tc.rerunOK)
 				}
-				if !tc.rerunOK && !strings.Contains(out, "This script is stale, reload the page") {
+				if !tc.rerunOK && !strings.Contains(out, "This script is stale, reload the page") && !strings.Contains(out, "may or may not have landed") {
 					t.Error("rerun refused without the stale message")
 				}
 			}

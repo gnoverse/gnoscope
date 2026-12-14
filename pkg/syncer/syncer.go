@@ -1145,6 +1145,17 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("last synced call height: %w", err)
 	}
+	// A send or memo whose write failed sits below rows that did get stored,
+	// so the highest stored row alone would resume past it for good. An
+	// earlier walk left a floor for that: start there when it is lower.
+	floor, hasFloor, err := s.db.CallsRewalkFloor(s.networkID)
+	if err != nil {
+		return fmt.Errorf("calls re-walk floor: %w", err)
+	}
+	if hasFloor && lastHeight != nil && floor < *lastHeight {
+		f := floor
+		lastHeight = &f
+	}
 
 	// The tip as of *before* the walk: anything the indexer holds at or below
 	// it is above lastHeight and reached by the walk, so a nil walk proves the
@@ -1163,13 +1174,20 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 	// walk goes on, but the walked-through cursor is then not advanced: it
 	// would vouch for heights whose sends are missing, and /grants would read
 	// what they paid as never received.
-	writeErrs := 0
+	// failedAt is the lowest height among them: the next walk restarts below it.
+	writeErrs, failedAt := 0, 0
+	failed := func(h int) {
+		if writeErrs == 0 || h < failedAt {
+			failedAt = h
+		}
+		writeErrs++
+	}
 	err = walkTransactions(ctx, lastHeight, s.client.GetTransactionsFromHeight, func(txs []indexer.Transaction) {
 		times := s.fetchBlockTimes(ctx, txs)
 		for _, tx := range txs {
 			bt := times[tx.BlockHeight]
 			if !s.upsertTx(tx, bt) {
-				writeErrs++
+				failed(tx.BlockHeight)
 			}
 			storageCount += s.recordStorageEvents(tx, bt)
 			transferCount += s.recordTokenTransfers(tx, bt)
@@ -1209,7 +1227,7 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 						tx.Success,
 					); err != nil {
 						log.Printf("[%s] process send: %v", s.networkID, err)
-						writeErrs++
+						failed(tx.BlockHeight)
 						continue
 					}
 					sendCount++
@@ -1219,12 +1237,25 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 	})
 	log.Printf("[%s] synced %d calls, %d sends, %d storage events, %d token transfers, %d coin transfers, %d session grants",
 		s.networkID, callCount, sendCount, storageCount, transferCount, coinCount, sessionCount)
+	// Recorded even when the walk then broke: the rows stored above the
+	// failed one already lift the resume height past it.
+	if writeErrs > 0 {
+		if ferr := s.db.LowerCallsRewalkFloor(s.networkID, failedAt-1); ferr != nil {
+			return fmt.Errorf("calls re-walk floor: %w", ferr)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("walk transactions: %w", err)
 	}
 	if writeErrs > 0 {
-		log.Printf("[%s] calls walk: %d send or memo writes failed, walked-through cursor not advanced", s.networkID, writeErrs)
+		log.Printf("[%s] calls walk: %d send or memo writes failed from height %d, walked-through cursor not advanced, next walk restarts there", s.networkID, writeErrs, failedAt)
 		return nil
+	}
+	// A clean walk from lastHeight passed any floor at or above it.
+	if hasFloor {
+		if err := s.db.ClearCallsRewalkFloor(s.networkID, lastHeight); err != nil {
+			return fmt.Errorf("clear calls re-walk floor: %w", err)
+		}
 	}
 	if tipErr == nil && tip > 0 {
 		if err := s.db.SetCallsWalkedThrough(s.networkID, tip); err != nil {
