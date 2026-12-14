@@ -38,7 +38,7 @@ const (
 	grantsSourceNetwork  = "onyx"     // where the realms were published
 	grantsPayNetwork     = "gnoland1" // where grants are paid
 	grantsMeasureTTL     = 30 * time.Minute
-	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is retried soon
+	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is stale soon; reruns are still throttled (lastStart)
 	grantsMeasureTimeout = 15 * time.Minute
 	grantsConcurrency    = 8
 
@@ -122,8 +122,12 @@ type grantsJob struct {
 
 	// lastForced: when the last ?refresh=1 started a measurement.
 	lastForced time.Time
-	done       atomic.Int64
-	total      atomic.Int64
+	// lastStart: when any measurement last started. An automatic rerun (an
+	// incomplete or failed one, usually rate limited) waits
+	// grantsRefreshMinInterval after it, like a forced one.
+	lastStart time.Time
+	done      atomic.Int64
+	total     atomic.Int64
 }
 
 var grantsState grantsJob
@@ -150,9 +154,17 @@ func (a *API) ensureGrants(force bool) (throttled time.Duration) {
 	if !force && grantsFresh(g.snap, now) {
 		return throttled
 	}
+	// Not fresh: an incomplete or failed measurement was most likely rate
+	// limited, and each rerun is hundreds of mainnet reads. Automatic reruns
+	// get the forced one's window. A complete snapshot goes stale only after
+	// grantsMeasureTTL, past this window already.
+	if !force && !g.lastStart.IsZero() && now.Sub(g.lastStart) < grantsRefreshMinInterval {
+		return throttled
+	}
 	if force {
 		g.lastForced = now
 	}
+	g.lastStart = now
 	g.running = true
 	g.done.Store(0)
 	g.total.Store(0)
@@ -224,6 +236,106 @@ var (
 		return h, err
 	}
 )
+
+// grantsAccountSeq reads an account's sequence on the pay chain. A body the
+// decoder does not recognise is an error, not sequence 0: 0 could match an
+// empty send index and allow a script. Swapped in tests.
+var grantsAccountSeq = grantsAccountSeqLive
+
+func grantsAccountSeqLive(ctx context.Context, rpcURL, addr string) (int64, error) {
+	raw, err := fetchABCIQuery(ctx, rpcURL, "auth/accounts/"+addr, "")
+	if err != nil {
+		return 0, err
+	}
+	acct, err := decodeAccount(raw)
+	if err != nil {
+		return 0, err
+	}
+	if body := strings.TrimSpace(raw); !acct.Exists && body != "" && body != "null" {
+		return 0, fmt.Errorf("unrecognised auth/accounts answer for %s", addr)
+	}
+	return acct.Sequence, nil // no account: never signed, sequence 0
+}
+
+// grantsReadTTL: the head and sequence reads are cached this long, so a page
+// load is not one uncached rpc.gno.land call each.
+const grantsReadTTL = 20 * time.Second
+
+type grantsCachedRead struct {
+	v  int64
+	at time.Time
+}
+
+// grantsReads caches the head per RPC and the sequence per RPC and address.
+var grantsReads = struct {
+	mu   sync.Mutex
+	head map[string]grantsCachedRead
+	seq  map[string]grantsCachedRead
+}{head: map[string]grantsCachedRead{}, seq: map[string]grantsCachedRead{}}
+
+func grantsReadsReset() {
+	grantsReads.mu.Lock()
+	grantsReads.head = map[string]grantsCachedRead{}
+	grantsReads.seq = map[string]grantsCachedRead{}
+	grantsReads.mu.Unlock()
+}
+
+func grantsCached(m map[string]grantsCachedRead, key string) (int64, bool) {
+	grantsReads.mu.Lock()
+	defer grantsReads.mu.Unlock()
+	c, ok := m[key]
+	if !ok || time.Since(c.at) >= grantsReadTTL {
+		return 0, false
+	}
+	return c.v, true
+}
+
+func grantsStore(m map[string]grantsCachedRead, key string, v int64) {
+	grantsReads.mu.Lock()
+	m[key] = grantsCachedRead{v: v, at: time.Now()}
+	grantsReads.mu.Unlock()
+}
+
+// grantsHead is the pay chain head, cached grantsReadTTL. Failures are not
+// cached.
+func grantsHead(ctx context.Context, rpcURL string) (int, error) {
+	if v, ok := grantsCached(grantsReads.head, rpcURL); ok {
+		return int(v), nil
+	}
+	h, err := grantsChainHead(ctx, rpcURL)
+	if err != nil {
+		return 0, err
+	}
+	grantsStore(grantsReads.head, rpcURL, int64(h))
+	return h, nil
+}
+
+// grantsFromSequence is addr's sequence, for comparison with sent, the
+// number of txs the index holds from it. A cached value may only refuse:
+// one that differs from sent is returned as is, one that equals it is read
+// again, so a script is only ever allowed on a fresh read.
+func grantsFromSequence(ctx context.Context, rpcURL, addr string, sent int64) (int64, error) {
+	key := rpcURL + " " + addr
+	if v, ok := grantsCached(grantsReads.seq, key); ok && v != sent {
+		return v, nil
+	}
+	s, err := grantsAccountSeq(ctx, rpcURL, addr)
+	if err != nil {
+		return 0, err
+	}
+	grantsStore(grantsReads.seq, key, s)
+	return s, nil
+}
+
+// grantsSeqMismatch says why From's sequence cannot back a script, "" when
+// it can: every tx From signed must be a bank send in the index, or a batch
+// that landed after the index was read would be paid again.
+func grantsSeqMismatch(from string, seq, sent int64) string {
+	if seq == sent {
+		return ""
+	}
+	return fmt.Sprintf("%s is at sequence %d on %s but the send index holds %d transactions with bank sends from it: %d signed transactions are not accounted for, and one may be a batch that landed late. An address that ever signed anything other than bank sends never matches, and that refusal is on purpose: use a key that only pays grants", from, seq, grantsPayNetwork, sent, seq-sent)
+}
 
 // grantsIndexStale says why the pay network's send index cannot back a
 // script, "" when it can. indexed is the last indexed call or send height,
@@ -591,6 +703,14 @@ type grantsView struct {
 	ChainHead     int
 	IndexStale    string
 
+	// FromSeq is From's sequence on PayNet (HaveSeq: it was read), FromSent
+	// the txs with bank sends from it in the index. SeqMismatch, non-empty,
+	// withholds the script.
+	FromSeq     int64
+	HaveSeq     bool
+	FromSent    int64
+	SeqMismatch string
+
 	// RefreshNote: a ?refresh=1 inside grantsRefreshMinInterval was ignored.
 	RefreshNote string
 }
@@ -669,12 +789,41 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		}
 		if pay := a.rpcURLFor(grantsPayNetwork); pay != "" {
 			hctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			if head, err := grantsChainHead(hctx, pay); err == nil {
+			if head, err := grantsHead(hctx, pay); err == nil {
 				v.ChainHead = head
 			}
 			cancel()
 		}
 		v.IndexStale = grantsIndexStale(v.IndexedHeight, v.ChainHead)
+
+		// A batch can land after the index was read, or after this page was
+		// loaded: a lag inside grantsMaxIndexLag still misses it, and the next
+		// list (its recipients, a new list id, a clean state dir) pays it
+		// again. From's sequence counts every tx it signed, failed ones too;
+		// the index must hold exactly that many from it. The script then
+		// checks the chain is still at that sequence before it signs.
+		if grants.AddrRe.MatchString(v.From) {
+			sent, err := a.db.TxsFrom(grantsPayNetwork, v.From)
+			if err != nil {
+				http.Error(w, "reading sends from the sending address: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			v.FromSent = sent
+			pay := a.rpcURLFor(grantsPayNetwork)
+			if pay == "" {
+				v.SeqMismatch = fmt.Sprintf("no verified RPC endpoint for %s, so the sequence of %s is unknown", grantsPayNetwork, v.From)
+			} else {
+				sctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				seq, err := grantsFromSequence(sctx, pay, v.From, sent)
+				cancel()
+				if err != nil {
+					v.SeqMismatch = fmt.Sprintf("the sequence of %s on %s could not be read (%v), so whether it signed anything the send index has not seen is unknown", v.From, grantsPayNetwork, err)
+				} else {
+					v.FromSeq, v.HaveSeq = seq, true
+					v.SeqMismatch = grantsSeqMismatch(v.From, seq, sent)
+				}
+			}
+		}
 
 		// Senders are the listed keys plus the from address; on top of them
 		// any send in a tx carrying the grant memo counts, whoever signed it,
@@ -704,8 +853,9 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		// No script from partial numbers: an incomplete row's delta is a
 		// lower bound, and a batch built on it underpays. None from a stale
 		// send index either: its received is too low, and that overpays.
-		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 && v.IndexStale == "" {
-			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay}
+		// None either when From signed something the index does not hold.
+		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 && v.IndexStale == "" && v.SeqMismatch == "" && v.HaveSeq {
+			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay, Sequence: v.FromSeq}
 			if grants.AddrRe.MatchString(v.Funder) || v.Funder == "" {
 				s, err := grants.Script(plan)
 				if err != nil {
@@ -729,6 +879,10 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		}
 		if v.IndexStale != "" {
 			http.Error(w, "no script: "+v.IndexStale+". What was already received would be read too low and paid again; retry once the index has caught up.", http.StatusConflict)
+			return
+		}
+		if v.SeqMismatch != "" {
+			http.Error(w, "no script: "+v.SeqMismatch+".", http.StatusConflict)
 			return
 		}
 		if v.Script == "" {
@@ -852,6 +1006,7 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 
 {{if .Incomplete}}{{if .Snap}}<p class="err">Script withheld until the measurement is complete.</p>{{end}}
 {{else if .IndexStale}}<p class="err">Script withheld until the {{.PayNet}} send index is current.</p>
+{{else if .SeqMismatch}}<div class="banner err" role="alert"><b>Sending address out of step: no script.</b> {{if .HaveSeq}}Sequence {{.FromSeq}}, {{.FromSent}} transactions indexed. {{end}}{{.SeqMismatch}}. If a batch was just sent, rerun that script file, or reload once the index has caught up.</div>
 {{else if .Script}}
 <p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh" rel="nofollow">Download script</a></p>
 <pre>{{.Script}}</pre>

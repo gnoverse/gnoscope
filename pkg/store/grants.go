@@ -65,6 +65,17 @@ func (d *DB) GrantPackages(network string) ([]GrantPackage, error) {
 	return out, deps.Err()
 }
 
+// TxsFrom counts the distinct transactions with a bank send from addr on a
+// network, failed ones included: a tx that fails in DeliverTx still consumes
+// a sequence. /grants compares it with addr's account sequence.
+func (d *DB) TxsFrom(network, addr string) (int64, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var n int64
+	err := d.db.QueryRow(`SELECT COUNT(DISTINCT tx_hash) FROM bank_sends WHERE network = ? AND from_address = ?`, network, addr).Scan(&n)
+	return n, err
+}
+
 // GrantsReceived sums successful bank sends on a network, per recipient, in
 // ugnot: every send from any of senders, plus every send in a transaction
 // whose memo is memo (empty: no memo match), whoever signed it. The memo leg

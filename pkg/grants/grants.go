@@ -139,6 +139,11 @@ type Plan struct {
 	Payments []Payment
 	Remote   string
 	Chain    string
+	// Sequence is From's account sequence on the pay chain when the page
+	// counted what From had sent. The script refuses to start a fresh run
+	// unless the chain still says so: anything From signed since is unknown
+	// to this list, and may be a batch of it that landed late.
+	Sequence int64
 }
 
 // Totals returns grants in GNOT, the batch sizes and fees in ugnot.
@@ -163,9 +168,12 @@ func (p Plan) FundGnot() int64 {
 
 // ListID names a payment list, so its state directory is its own: a rerun of
 // the same script skips what it already sent, and the next batch, a different
-// list, starts clean instead of finding the last one's done markers.
+// list, starts clean instead of finding the last one's done markers. The
+// pinned sequence is part of it, so markers are only ever read against the
+// sequence they were counted from.
 func (p Plan) ListID() string {
 	h := sha256.New()
+	fmt.Fprintf(h, "sequence %d\n", p.Sequence)
 	for _, x := range p.Payments {
 		fmt.Fprintf(h, "%s %d\n", x.Addr, x.Gnot)
 	}
@@ -183,6 +191,9 @@ func Script(p Plan) (string, error) {
 	}
 	if len(p.Payments) == 0 {
 		return "", fmt.Errorf("nothing to pay")
+	}
+	if p.Sequence < 0 {
+		return "", fmt.Errorf("sequence %d of %s is not a sequence", p.Sequence, p.From)
 	}
 	for _, x := range p.Payments {
 		if !AddrRe.MatchString(x.Addr) || x.Gnot <= 0 {
@@ -217,6 +228,7 @@ func Script(p Plan) (string, error) {
 		"@TXS@", strconv.Itoa(len(batches)),
 		"@FUND@", strconv.FormatInt(p.FundGnot(), 10),
 		"@LISTID@", p.ListID(),
+		"@SEQ@", strconv.FormatInt(p.Sequence, 10),
 		"@MEMO@", Memo,
 		"@LIST@", list.String(),
 	)
@@ -251,6 +263,28 @@ cat > "$STATE/list.txt" <<'LIST'
 addr="$(gnokey list | awk -v k="$KEY" '$2 == k { for (i = 1; i <= NF; i++) if ($i ~ /^g1/) print $i }' | head -1)"
 if [ "$addr" != "$FROM" ]; then echo "Key '$KEY' is '$addr', expected $FROM." >&2; exit 1; fi
 
+acct="$(gnokey query "auth/accounts/$FROM" -remote "$REMOTE")"
+num="$(printf '%s' "$acct" | grep -o '"account_number": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+seq="$(printf '%s' "$acct" | grep -o '"sequence": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+case "$num" in ''|*[!0-9]*) echo "Could not read the account number of $FROM: '$num'." >&2; exit 1;; esac
+case "$seq" in ''|*[!0-9]*) echo "Could not read the sequence of $FROM: '$seq'. A pending batch is checked against it, so nothing is sent without it." >&2; exit 1;; esac
+echo "Account number $num, sequence $seq."
+
+# The page counted what $FROM had sent at sequence SEQ0. Anything signed since
+# (a late batch of an earlier list, this list from another machine) is not in
+# this list's amounts and may be paid again: refuse before signing anything.
+# A run of this script moves the sequence by one per batch it signed, so with
+# markers here it is SEQ0 plus the done batches, plus at most the pending one.
+SEQ0=@SEQ@
+ndone="$(ls "$STATE" | grep -c '^done-' || true)"
+npend="$(ls "$STATE" | grep -c '^pending-' || true)"
+lo=$(( SEQ0 + ndone )); hi=$(( SEQ0 + ndone + npend ))
+if [ "$seq" -lt "$lo" ] || [ "$seq" -gt "$hi" ]; then
+  if [ "$lo" -eq "$hi" ]; then want="$lo"; else want="$lo to $hi"; fi
+  echo "This script is stale, reload the page: $FROM is at sequence $seq, this script expects $want ($ndone done, $npend pending batches here). Something was signed by $FROM that this list does not account for; nothing sent." >&2
+  exit 1
+fi
+
 balance() { gnokey query "bank/balances/$FROM" -remote "$REMOTE" | grep -o '[0-9][0-9]*ugnot' | head -1 | tr -d 'ugnot'; }
 have="$(balance)"; have="${have:-0}"
 n="$(grep -c . "$STATE/list.txt")"
@@ -261,13 +295,6 @@ elif [ "$have" -lt "$NEED_UGNOT" ]; then echo "Not enough GNOT yet: send @FUND@ 
 echo "About to send $total GNOT in $n payments, in batches of $BATCH."
 read -r -p "Type yes to continue: " ok
 [ "$ok" = "yes" ] || { echo "Stopped, nothing sent."; exit 1; }
-
-acct="$(gnokey query "auth/accounts/$FROM" -remote "$REMOTE")"
-num="$(printf '%s' "$acct" | grep -o '"account_number": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
-seq="$(printf '%s' "$acct" | grep -o '"sequence": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
-case "$num" in ''|*[!0-9]*) echo "Could not read the account number of $FROM: '$num'." >&2; exit 1;; esac
-case "$seq" in ''|*[!0-9]*) echo "Could not read the sequence of $FROM: '$seq'. A pending batch is checked against it, so nothing is sent without it." >&2; exit 1;; esac
-echo "Account number $num, sequence $seq."
 
 rm -f "$STATE"/batch-??
 split -l "$BATCH" -d "$STATE/list.txt" "$STATE/batch-"

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -114,6 +115,7 @@ func TestScriptGolden(t *testing.T) {
 			{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50},
 			{"g17dvvky49vjqj6a4cjhwcvzctteqjm9stee000h", 100},
 		},
+		Sequence: 7,
 	}
 	got, err := Script(p)
 	if err != nil {
@@ -148,6 +150,7 @@ func TestScriptRefuses(t *testing.T) {
 		{"empty", Plan{From: ok[0].Addr}},
 		{"bad payee", Plan{From: ok[0].Addr, Payments: []Payment{{"g1'", 50}}}},
 		{"zero", Plan{From: ok[0].Addr, Payments: []Payment{{ok[0].Addr, 0}}}},
+		{"negative sequence", Plan{From: ok[0].Addr, Payments: ok, Sequence: -1}},
 	} {
 		if _, err := Script(tc.p); err == nil {
 			t.Errorf("%s: Script accepted %+v", tc.name, tc.p)
@@ -217,7 +220,7 @@ func TestScriptPendingRerun(t *testing.T) {
 		t.Skip("no bash")
 	}
 	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
-	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}})
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +275,87 @@ func TestScriptPendingRerun(t *testing.T) {
 			}
 			if d, _ := filepath.Glob(filepath.Join(state, "*", "done-batch-00")); len(d) != 1 {
 				t.Error("batch not marked done after the rerun")
+			}
+		})
+	}
+}
+
+// The page pins From's sequence into the script. A fresh state dir must find
+// the chain exactly there: batch-01 of an earlier list landing after the page
+// counted, or this list run from another machine, moves it, and paying on
+// would pay twice. With markers, the sequence may only have moved by what
+// this dir signed.
+func TestScriptStaleSequence(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		chainSeq   string // account sequence before the first run
+		first      string // broadcast mode of the first run
+		bumpAfter  bool   // something else signs between the runs
+		firstOK    bool   // first run succeeds
+		rerun      bool
+		rerunOK    bool
+		broadcasts int
+	}{
+		{"fresh dir, chain moved past the pinned sequence: stale", "6", "ok", false, false, false, false, 0},
+		{"fresh dir, chain behind the pinned sequence: stale", "4", "ok", false, false, false, false, 0},
+		{"fresh dir, chain at the pinned sequence: pays", "5", "ok", false, true, false, false, 1},
+		{"pending landed, then another tx: stale on resume", "5", "late", true, false, true, false, 1},
+		{"pending landed, nothing else: resume marks done", "5", "late", false, false, true, true, 1},
+		{"all done, rerun: nothing signed again", "5", "ok", false, true, true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			must(t, os.MkdirAll(bin, 0o755))
+			must(t, os.WriteFile(filepath.Join(bin, "gnokey"), []byte(fakeGnokey), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "script.sh"), []byte(sh), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte(tc.chainSeq+"\n"), 0o644))
+			run := func(mode string) (string, error) {
+				must(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(mode), 0o644))
+				cmd := exec.Command(bash, filepath.Join(dir, "script.sh"))
+				cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + dir, "KEY=grants", "FAKE_DIR=" + dir, "FAKE_FROM=" + from}
+				cmd.Stdin = strings.NewReader("yes\n")
+				out, err := cmd.CombinedOutput()
+				t.Logf("%s run:\n%s", mode, out)
+				return string(out), err
+			}
+			out, err := run(tc.first)
+			if (err == nil) != tc.firstOK {
+				t.Fatalf("first run err = %v, want ok = %v", err, tc.firstOK)
+			}
+			stale := !tc.firstOK && tc.first == "ok"
+			if stale != strings.Contains(out, "This script is stale, reload the page") {
+				t.Errorf("first run stale message = %v, want %v", !stale, stale)
+			}
+			if tc.rerun {
+				if tc.bumpAfter {
+					b, _ := os.ReadFile(filepath.Join(dir, "seq"))
+					n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+					must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte(strconv.Itoa(n+1)+"\n"), 0o644))
+				}
+				out, err := run("ok")
+				if (err == nil) != tc.rerunOK {
+					t.Fatalf("rerun err = %v, want ok = %v", err, tc.rerunOK)
+				}
+				if !tc.rerunOK && !strings.Contains(out, "This script is stale, reload the page") {
+					t.Error("rerun refused without the stale message")
+				}
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, "broadcasts"))
+			if n := strings.Count(string(b), "x"); n != tc.broadcasts {
+				t.Errorf("broadcasts = %d, want %d", n, tc.broadcasts)
+			}
+			if s, _ := os.ReadFile(filepath.Join(dir, "signed")); strings.Count(string(s), "\n") != tc.broadcasts {
+				t.Errorf("signed %q, want %d signatures", s, tc.broadcasts)
 			}
 		})
 	}

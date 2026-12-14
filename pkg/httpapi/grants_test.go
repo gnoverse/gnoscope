@@ -42,7 +42,13 @@ func grantsTestPay(t *testing.T, a *API, db *store.DB, indexed, head int) {
 	priceCache.mu.Unlock()
 	grantsChainHead = func(context.Context, string) (int, error) { return head, nil }
 	grantsBalance = func(context.Context, string, string) (string, error) { return "1000000ugnot", nil }
+	// The sending account's sequence follows the index unless a test says
+	// otherwise: every tx it signed is an indexed bank send.
+	grantsAccountSeq = func(_ context.Context, _, addr string) (int64, error) { return db.TxsFrom(grantsPayNetwork, addr) }
+	grantsReadsReset()
 	t.Cleanup(func() {
+		grantsReadsReset()
+		grantsAccountSeq = grantsAccountSeqLive
 		priceCache.mu.Lock()
 		delete(priceCache.by, grantsPayNetwork)
 		priceCache.mu.Unlock()
@@ -193,11 +199,11 @@ func grantsTestAPI(t *testing.T) (*API, *store.DB) {
 	a.setRPCVerified(grantsSourceNetwork, "fake://onyx")
 	grantsState.mu.Lock()
 	grantsState.snap = &grantsSnapshot{Creators: []grantCreator{{Addr: grantA, CostUgnot: 1}}, At: time.Now(), GasPriceGas: 1000, GasPriceUgnot: 1}
-	grantsState.running, grantsState.lastForced = false, time.Time{}
+	grantsState.running, grantsState.lastForced, grantsState.lastStart = false, time.Time{}, time.Time{}
 	grantsState.mu.Unlock()
 	t.Cleanup(func() {
 		grantsState.mu.Lock()
-		grantsState.snap, grantsState.lastForced = nil, time.Time{}
+		grantsState.snap, grantsState.lastForced, grantsState.lastStart = nil, time.Time{}, time.Time{}
 		grantsState.mu.Unlock()
 	})
 	return a, db
@@ -482,5 +488,168 @@ func TestParseGrantProbes(t *testing.T) {
 		if got := gnotString(in); got != want {
 			t.Errorf("gnotString(%d) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Batch-00 lands at H, batch-01 times out and lands at H+1, the index has
+// only seen H: From's sequence is one ahead of the sends indexed from it, and
+// the next list would pay batch-01 again. No script, both forms, until they
+// match; the script that is served pins the sequence.
+func TestGrantsSequenceGate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sent   int   // txs with bank sends from From in the index
+		seq    int64 // From's sequence on the chain
+		seqErr bool
+		want   int
+		banner string
+	}{
+		{"index one short of the sequence", 1, 2, false, 409, "is at sequence 2"},
+		{"index matches the sequence", 2, 2, false, 200, ""},
+		{"never signed", 0, 0, false, 200, ""},
+		{"sequence unreadable", 1, 0, true, 409, "could not be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, db := grantsTestAPI(t)
+			grantsTestPay(t, a, db, grantsTestHead, grantsTestHead)
+			for i := 0; i < tc.sent; i++ {
+				// to someone not on the list, success or not: both use a sequence
+				if err := db.InsertBankSend(grantsPayNetwork, fmt.Sprintf("F%d", i), grantsTestHead-1, "", grantFrom, grantB, "1ugnot", i%2 == 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reads := 0
+			grantsAccountSeq = func(context.Context, string, string) (int64, error) {
+				reads++
+				if tc.seqErr {
+					return 0, fmt.Errorf("429")
+				}
+				return tc.seq, nil
+			}
+			rec := httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?format=sh&from="+grantFrom, nil))
+			if rec.Code != tc.want {
+				t.Fatalf("script status = %d, want %d: %s", rec.Code, tc.want, rec.Body)
+			}
+			if tc.want == 200 && !strings.Contains(rec.Body.String(), fmt.Sprintf("SEQ0=%d\n", tc.seq)) {
+				t.Errorf("script does not pin sequence %d", tc.seq)
+			}
+			if tc.banner != "" && !strings.Contains(rec.Body.String(), tc.banner) {
+				t.Errorf("refusal %q lacks %q", rec.Body, tc.banner)
+			}
+			rec = httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?from="+grantFrom, nil))
+			page := rec.Body.String()
+			if got := strings.Contains(page, "#!/usr/bin/env bash"); got != (tc.want == 200) {
+				t.Errorf("page shows a script = %v, want %v", got, tc.want == 200)
+			}
+			if got := strings.Contains(page, "Sending address out of step"); got != (tc.want != 200) {
+				t.Errorf("out-of-step banner = %v, want %v", got, tc.want != 200)
+			}
+			// Two loads, two reads when allowing: a cached value never allows.
+			if tc.want == 200 && reads != 2 {
+				t.Errorf("sequence reads = %d over two allowing loads, want 2", reads)
+			}
+			if tc.want == 409 && !tc.seqErr && reads != 1 {
+				t.Errorf("sequence reads = %d over two refusing loads, want 1 (cached)", reads)
+			}
+		})
+	}
+}
+
+// A cached sequence that would refuse is used; one that would allow is read
+// again, and the fresh value decides.
+func TestGrantsSequenceCacheOnlyRefuses(t *testing.T) {
+	grantsReadsReset()
+	t.Cleanup(grantsReadsReset)
+	chain := int64(3)
+	grantsAccountSeq = func(context.Context, string, string) (int64, error) { return chain, nil }
+	t.Cleanup(func() { grantsAccountSeq = grantsAccountSeqLive })
+	ctx := context.Background()
+	if s, _ := grantsFromSequence(ctx, "r", grantFrom, 3); s != 3 {
+		t.Fatalf("first read = %d", s)
+	}
+	chain = 4 // batch-01 landed after the first read
+	if s, _ := grantsFromSequence(ctx, "r", grantFrom, 3); s != 4 {
+		t.Errorf("cached 3 equals sent 3 and allowed without a fresh read: got %d, want 4", s)
+	}
+	chain = 5
+	if s, _ := grantsFromSequence(ctx, "r", grantFrom, 5); s != 4 {
+		t.Errorf("cached 4 refuses sent 5 and is used: got %d, want 4", s)
+	}
+}
+
+// The head read is cached grantsReadTTL.
+func TestGrantsHeadCached(t *testing.T) {
+	grantsReadsReset()
+	t.Cleanup(grantsReadsReset)
+	n := 0
+	grantsChainHead = func(context.Context, string) (int, error) { n++; return 100 + n, nil }
+	t.Cleanup(func() {
+		grantsChainHead = func(ctx context.Context, rpcURL string) (int, error) {
+			_, h, err := rpcStatus(ctx, rpcURL)
+			return h, err
+		}
+	})
+	for i := 0; i < 3; i++ {
+		if h, err := grantsHead(context.Background(), "r"); err != nil || h != 101 {
+			t.Errorf("head = %d, %v; want 101 from the cache", h, err)
+		}
+	}
+	if n != 1 {
+		t.Errorf("head read %d times in %s, want 1", n, grantsReadTTL)
+	}
+}
+
+// An incomplete or failed measurement is not rerun by every page load: an
+// automatic rerun waits grantsRefreshMinInterval after the last start.
+func TestGrantsAutoRerunThrottle(t *testing.T) {
+	a, _ := grantsTestAPI(t)
+	t0 := time.Now()
+	now := t0
+	grantsNow = func() time.Time { return now }
+	t.Cleanup(func() { grantsNow = time.Now })
+	// No packages and no pay RPC: a measurement that starts ends at once.
+	settle := func() {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			grantsState.mu.Lock()
+			running := grantsState.running
+			grantsState.mu.Unlock()
+			if !running {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("measurement did not finish")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	t.Cleanup(settle)
+	for _, tc := range []struct {
+		name   string
+		snap   *grantsSnapshot
+		after  time.Duration // since the last start
+		starts bool
+	}{
+		{"incomplete, 3 min after", &grantsSnapshot{At: t0.Add(-3 * time.Minute), Incomplete: []string{"x"}}, 3 * time.Minute, false},
+		{"failed (no snapshot), 1 min after", nil, time.Minute, false},
+		{"incomplete, past the window", &grantsSnapshot{At: t0.Add(-11 * time.Minute), Incomplete: []string{"x"}}, grantsRefreshMinInterval + time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grantsState.mu.Lock()
+			grantsState.snap, grantsState.running, grantsState.lastErr = tc.snap, false, "rate limited"
+			grantsState.lastStart = now.Add(-tc.after)
+			before := grantsState.lastStart
+			grantsState.mu.Unlock()
+			a.ensureGrants(false)
+			grantsState.mu.Lock()
+			started := grantsState.lastStart != before
+			grantsState.mu.Unlock()
+			settle()
+			if started != tc.starts {
+				t.Errorf("started = %v, want %v", started, tc.starts)
+			}
+		})
 	}
 }
