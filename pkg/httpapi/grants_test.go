@@ -294,6 +294,67 @@ func TestGrantsWalkedThroughCursor(t *testing.T) {
 	}
 }
 
+// A failed send write leaves the highest stored row, and the cursor, where they
+// were: only the re-walk floor says a send below them may be missing. With the
+// index otherwise current, a floor withholds the script both ways; cleared, the
+// same index allows it.
+func TestGrantsRewalkFloor(t *testing.T) {
+	lastSend := grantsFirstBatchHeight + 1
+	for _, tc := range []struct {
+		name    string
+		floor   int  // 0: none set
+		cleared bool // floor set, then cleared as a clean walk does
+		want    int
+	}{
+		{"no floor", 0, false, 200},
+		{"floor present", lastSend + 5, false, 409},
+		{"floor cleared", lastSend + 5, true, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, db := grantsTestAPI(t)
+			grantsTestPay(t, a, db, lastSend, grantsTestHead)
+			if err := db.SetCallsWalkedThrough(grantsPayNetwork, grantsTestHead-2); err != nil {
+				t.Fatal(err)
+			}
+			if tc.floor > 0 {
+				if err := db.LowerCallsRewalkFloor(grantsPayNetwork, tc.floor); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cleared {
+				if err := db.ClearCallsRewalkFloor(grantsPayNetwork, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale := tc.want != 200
+
+			rec := httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?format=sh&from="+grantFrom, nil))
+			if rec.Code != tc.want {
+				t.Errorf("script status = %d, want %d: %s", rec.Code, tc.want, rec.Body)
+			}
+			if stale && !strings.Contains(rec.Body.String(), fmt.Sprintf("above height %d", tc.floor)) {
+				t.Errorf("refusal does not name the floor: %q", rec.Body)
+			}
+
+			// The form page itself answers 200; it withholds the script and
+			// shows the stale banner.
+			rec = httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?from="+grantFrom, nil))
+			page := rec.Body.String()
+			if rec.Code != 200 {
+				t.Fatalf("page status %d: %s", rec.Code, page)
+			}
+			if got := strings.Contains(page, "#!/usr/bin/env bash"); got == stale {
+				t.Errorf("page shows a script = %v with a re-walk floor = %v", got, stale)
+			}
+			if got := strings.Contains(page, "Send index stale"); got != stale {
+				t.Errorf("stale banner shown = %v, want %v", got, stale)
+			}
+		})
+	}
+}
+
 // ?refresh=1 starts a measurement at most once per grantsRefreshMinInterval,
 // whoever asks; inside the window the page shows the snapshot with a note.
 func TestGrantsRefreshThrottle(t *testing.T) {
