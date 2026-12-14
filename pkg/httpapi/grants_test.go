@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gnoverse/gnoscope/pkg/analyzer"
 	"github.com/gnoverse/gnoscope/pkg/config"
+	"github.com/gnoverse/gnoscope/pkg/grants"
 	"github.com/gnoverse/gnoscope/pkg/indexer"
 	"github.com/gnoverse/gnoscope/pkg/store"
 )
@@ -22,12 +24,49 @@ const (
 	grantFrom   = "g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3"
 )
 
+// grantsTestGasPrice is what the stubbed gnoland1 answers to auth/gasprice.
+const grantsTestGasPrice = `{"gas":"1000","price":"1ugnot"}`
+
+// grantsTestHead is the stubbed gnoland1 head, past the first grant batch.
+const grantsTestHead = grantsFirstBatchHeight + 1000
+
+// grantsTestPay gives the pay network a verified RPC with its storage price,
+// head and balances stubbed, and, when indexed > 0, a send index whose last
+// send is at that height (an unrelated send, received by nobody measured).
+// The test's own probe must still answer auth/gasprice.
+func grantsTestPay(t *testing.T, a *API, db *store.DB, indexed, head int) {
+	t.Helper()
+	a.setRPCVerified(grantsPayNetwork, "fake://gnoland1")
+	priceCache.mu.Lock()
+	priceCache.by[grantsPayNetwork] = priceCacheEntry{price: 100, source: "chain", fetched: time.Now()}
+	priceCache.mu.Unlock()
+	grantsChainHead = func(context.Context, string) (int, error) { return head, nil }
+	grantsBalance = func(context.Context, string, string) (string, error) { return "1000000ugnot", nil }
+	t.Cleanup(func() {
+		priceCache.mu.Lock()
+		delete(priceCache.by, grantsPayNetwork)
+		priceCache.mu.Unlock()
+		grantsChainHead = func(ctx context.Context, rpcURL string) (int, error) {
+			_, h, err := rpcStatus(ctx, rpcURL)
+			return h, err
+		}
+		grantsBalance = fetchBalanceErr
+	})
+	if indexed > 0 {
+		const other = "g1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+		if err := db.InsertBankSend(grantsPayNetwork, "IDX", indexed, time.Now().UTC().Format(time.RFC3339), other, other, "1ugnot", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestGrantsPage(t *testing.T) {
 	db := store.NewTestDB(t)
 	nets := []config.NetworkConfig{{ID: grantsSourceNetwork}, {ID: grantsPayNetwork}}
 	db.SetConfiguredNetworks(nets)
 	a := NewAPI(db, map[string]*indexer.Client{}, nets, analyzer.NewAnalyzer(db))
 	a.setRPCVerified(grantsSourceNetwork, "fake://onyx")
+	grantsTestPay(t, a, db, grantsTestHead-1, grantsTestHead)
 
 	when := time.Now().UTC().Format(time.RFC3339)
 	for _, p := range []struct {
@@ -66,6 +105,8 @@ func TestGrantsPage(t *testing.T) {
 		calls = append(calls, path+" "+data)
 		callsMu.Unlock()
 		switch {
+		case path == "auth/gasprice":
+			return grantsTestGasPrice, nil
 		case path == "vm/qrender" && data == "gno.land/r/b/broken:":
 			return "", &abciError{Err: "Render not declared"}
 		case path == "vm/qstorage" && data == "gno.land/r/a/game/v2":
@@ -138,6 +179,256 @@ func TestGrantsPage(t *testing.T) {
 	a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?format=sh&from="+grantFrom, nil))
 	if rec.Code != 409 {
 		t.Errorf("after paying, script status = %d, want 409 (nothing left to pay)", rec.Code)
+	}
+}
+
+// grantsTestAPI is an API with both networks configured and the onyx RPC
+// verified, and a snapshot owing grantA 50 GNOT installed as fresh.
+func grantsTestAPI(t *testing.T) (*API, *store.DB) {
+	t.Helper()
+	db := store.NewTestDB(t)
+	nets := []config.NetworkConfig{{ID: grantsSourceNetwork}, {ID: grantsPayNetwork}}
+	db.SetConfiguredNetworks(nets)
+	a := NewAPI(db, map[string]*indexer.Client{}, nets, analyzer.NewAnalyzer(db))
+	a.setRPCVerified(grantsSourceNetwork, "fake://onyx")
+	grantsState.mu.Lock()
+	grantsState.snap = &grantsSnapshot{Creators: []grantCreator{{Addr: grantA, CostUgnot: 1}}, At: time.Now(), GasPriceGas: 1000, GasPriceUgnot: 1}
+	grantsState.running, grantsState.lastForced = false, time.Time{}
+	grantsState.mu.Unlock()
+	t.Cleanup(func() {
+		grantsState.mu.Lock()
+		grantsState.snap, grantsState.lastForced = nil, time.Time{}
+		grantsState.mu.Unlock()
+	})
+	return a, db
+}
+
+// A send index that is empty, short of the first batch, or lagging the head
+// would read received as 0 and pay everyone again: no script, both ways.
+func TestGrantsStaleIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		indexed, head int
+		want          int // format=sh status
+	}{
+		{"empty index", 0, grantsTestHead, 409},
+		{"index short of the first batch", grantsFirstBatchHeight - 1, grantsFirstBatchHeight + 5, 409},
+		{"index lags the head", grantsTestHead - grantsMaxIndexLag - 1, grantsTestHead, 409},
+		{"head unknown", grantsTestHead, 0, 409},
+		{"index at the lag bound", grantsTestHead - grantsMaxIndexLag, grantsTestHead, 200},
+		{"index at the head", grantsTestHead, grantsTestHead, 200},
+		{"index ahead of a lagging rpc", grantsTestHead + 3, grantsTestHead, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, db := grantsTestAPI(t)
+			grantsTestPay(t, a, db, tc.indexed, tc.head)
+			stale := tc.want != 200
+			if got := grantsIndexStale(tc.indexed, tc.head) != ""; got != stale {
+				t.Errorf("grantsIndexStale(%d, %d) stale = %v, want %v", tc.indexed, tc.head, got, stale)
+			}
+
+			rec := httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?format=sh&from="+grantFrom, nil))
+			if rec.Code != tc.want {
+				t.Errorf("script status = %d, want %d: %s", rec.Code, tc.want, rec.Body)
+			}
+			if stale && !strings.Contains(rec.Body.String(), "send index") && !strings.Contains(rec.Body.String(), "chain head") {
+				t.Errorf("refusal does not say why: %q", rec.Body)
+			}
+
+			rec = httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?from="+grantFrom, nil))
+			page := rec.Body.String()
+			if got := strings.Contains(page, "#!/usr/bin/env bash"); got == stale {
+				t.Errorf("page shows a script = %v with a stale index = %v", got, stale)
+			}
+			if got := strings.Contains(page, "Send index stale"); got != stale {
+				t.Errorf("stale banner shown = %v, want %v", got, stale)
+			}
+			if want := fmt.Sprintf("send index at height %d", tc.indexed); !strings.Contains(page, want) {
+				t.Errorf("page lacks %q", want)
+			}
+			if tc.head > 0 && !strings.Contains(page, fmt.Sprintf("chain head %d", tc.head)) {
+				t.Errorf("page lacks the chain head %d", tc.head)
+			}
+		})
+	}
+}
+
+// ?refresh=1 starts a measurement at most once per grantsRefreshMinInterval,
+// whoever asks; inside the window the page shows the snapshot with a note.
+func TestGrantsRefreshThrottle(t *testing.T) {
+	a, db := grantsTestAPI(t)
+	grantsTestPay(t, a, db, grantsTestHead, grantsTestHead)
+	measured := 0
+	var mu sync.Mutex
+	grantsProbe = func(_ context.Context, _, path, _ string) (string, error) {
+		if path == "auth/gasprice" {
+			mu.Lock()
+			measured++
+			mu.Unlock()
+			return grantsTestGasPrice, nil
+		}
+		return "ok", nil
+	}
+	t.Cleanup(func() { grantsProbe = fetchABCIQuery })
+	t0 := time.Now()
+	now := t0
+	grantsNow = func() time.Time { return now }
+	t.Cleanup(func() { grantsNow = time.Now })
+	settle := func() {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			grantsState.mu.Lock()
+			running := grantsState.running
+			grantsState.mu.Unlock()
+			if !running {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("measurement did not finish")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	count := func() int { mu.Lock(); defer mu.Unlock(); return measured }
+
+	for _, step := range []struct {
+		after     time.Duration
+		throttled bool
+		measures  int // measurements started so far
+	}{
+		{0, false, 1},
+		{time.Minute, true, 1},
+		{grantsRefreshMinInterval - time.Second, true, 1},
+		{grantsRefreshMinInterval + time.Second, false, 2},
+		{grantsRefreshMinInterval + 2*time.Minute, true, 2},
+	} {
+		now = t0.Add(step.after)
+		if got := a.ensureGrants(true) > 0; got != step.throttled {
+			t.Errorf("at +%s: throttled = %v, want %v", step.after, got, step.throttled)
+		}
+		settle()
+		if got := count(); got != step.measures {
+			t.Errorf("at +%s: %d measurements, want %d", step.after, got, step.measures)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?refresh=1", nil))
+	page := rec.Body.String()
+	settle()
+	if count() != 2 {
+		t.Errorf("a throttled page load measured again: %d", count())
+	}
+	for _, want := range []string{"at most once every 10m0s", `<meta name="robots" content="noindex,nofollow">`, `href="?refresh=1" rel="nofollow"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+	if strings.Contains(page, `href="?refresh=1">`) {
+		t.Error("a refresh link without rel=nofollow")
+	}
+	if got := rec.Header().Get("X-Robots-Tag"); got != "noindex, nofollow" {
+		t.Errorf("X-Robots-Tag = %q", got)
+	}
+}
+
+// A gas price that does not come from gnoland1 is a default: the
+// measurement is incomplete and no script is built from it.
+func TestGrantsGasPriceIncomplete(t *testing.T) {
+	oldBase, oldAttempts := probeBackoffBase, probeAttempts
+	probeBackoffBase, probeAttempts = time.Microsecond, 2
+	t.Cleanup(func() { probeBackoffBase, probeAttempts = oldBase, oldAttempts })
+	for _, tc := range []struct {
+		name       string
+		noPay      bool
+		answer     string
+		err        error
+		incomplete bool
+	}{
+		{"read", false, grantsTestGasPrice, nil, false},
+		{"no gnoland1 rpc", true, "", nil, true},
+		{"503 past retries", false, "", &rpcStatusError{Status: 503}, true},
+		{"definitive abci error", false, "", &abciError{Err: "unknown request"}, true},
+		{"unreadable", false, "nope", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, db := grantsTestAPI(t)
+			if !tc.noPay {
+				grantsTestPay(t, a, db, grantsTestHead, grantsTestHead)
+			}
+			grantsProbe = func(_ context.Context, _, path, _ string) (string, error) {
+				if path == "auth/gasprice" {
+					return tc.answer, tc.err
+				}
+				return "ok", nil
+			}
+			t.Cleanup(func() { grantsProbe = fetchABCIQuery })
+			snap, err := a.measureGrants(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(strings.Join(snap.Incomplete, "\n"), "gas price")
+			if got != tc.incomplete {
+				t.Errorf("gas price incomplete = %v, want %v: %q", got, tc.incomplete, snap.Incomplete)
+			}
+			if tc.noPay && !strings.Contains(strings.Join(snap.Incomplete, "\n"), "storage price") {
+				t.Errorf("no gnoland1 rpc, storage price not marked incomplete: %q", snap.Incomplete)
+			}
+		})
+	}
+}
+
+// Any successful send in a tx carrying the grant memo counts as received,
+// whoever signed it, on top of the senders; a send matching both counts once.
+func TestGrantsReceivedMemo(t *testing.T) {
+	db := store.NewTestDB(t)
+	const unlisted = "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+	when := time.Now().UTC().Format(time.RFC3339)
+	// M1 memo from an unlisted key: counts. M2 memo and a listed sender:
+	// counts once. M3 no memo, unlisted: no. M4 memo but failed: no. M5
+	// another memo: no.
+	for _, s := range []struct {
+		hash, from, to, amount string
+		ok                     bool
+	}{
+		{"M1", unlisted, grantA, "100000000ugnot", true},
+		{"M2", grantSender, grantA, "50000000ugnot", true},
+		{"M3", unlisted, grantB, "7000000ugnot", true},
+		{"M4", unlisted, grantB, "9000000ugnot", false},
+		{"M5", unlisted, grantB, "3000000ugnot", true},
+	} {
+		if err := db.InsertBankSend(grantsPayNetwork, s.hash, 10, when, s.from, s.to, s.amount, s.ok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.UpsertTxMemos(grantsPayNetwork, []store.TxMemoRow{
+		{Hash: "M1", Memo: grants.Memo, BlockHeight: 10},
+		{Hash: "M2", Memo: grants.Memo, BlockHeight: 10},
+		{Hash: "M4", Memo: grants.Memo, BlockHeight: 10},
+		{Hash: "M5", Memo: "something else", BlockHeight: 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		senders []string
+		memo    string
+		a, b    int64
+	}{
+		{"senders only", []string{grantSender}, "", 50_000_000, 0},
+		{"memo only", nil, grants.Memo, 150_000_000, 0},
+		{"both, counted once", []string{grantSender}, grants.Memo, 150_000_000, 0},
+		{"unlisted key listed", []string{unlisted}, grants.Memo, 150_000_000, 10_000_000},
+	} {
+		got, err := db.GrantsReceived(grantsPayNetwork, tc.senders, tc.memo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[grantA] != tc.a || got[grantB] != tc.b {
+			t.Errorf("%s: received %v, want %s %d, %s %d", tc.name, got, grantA, tc.a, grantB, tc.b)
+		}
 	}
 }
 

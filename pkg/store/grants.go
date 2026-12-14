@@ -65,25 +65,40 @@ func (d *DB) GrantPackages(network string) ([]GrantPackage, error) {
 	return out, deps.Err()
 }
 
-// GrantsReceived sums successful bank sends on a network from any of senders,
-// per recipient, in ugnot.
-func (d *DB) GrantsReceived(network string, senders []string) (map[string]int64, error) {
+// GrantsReceived sums successful bank sends on a network, per recipient, in
+// ugnot: every send from any of senders, plus every send in a transaction
+// whose memo is memo (empty: no memo match), whoever signed it. The memo leg
+// keeps a batch sent from a key nobody listed from being paid again. A send
+// matching both legs is one row under one OR, so it is counted once.
+//
+// tx_memos is written by the same transaction walk, before that
+// transaction's bank_sends rows (syncer.upsertTx), so an indexed send has its
+// memo indexed too.
+func (d *DB) GrantsReceived(network string, senders []string, memo string) (map[string]int64, error) {
 	out := map[string]int64{}
-	if len(senders) == 0 {
+	if len(senders) == 0 && memo == "" {
 		return out, nil
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
 	args := []any{network}
-	for _, s := range senders {
-		args = append(args, s)
+	var match []string
+	if len(senders) > 0 {
+		for _, s := range senders {
+			args = append(args, s)
+		}
+		match = append(match, `b.from_address IN (?`+strings.Repeat(",?", len(senders)-1)+`)`)
+	}
+	if memo != "" {
+		args = append(args, memo)
+		match = append(match, `EXISTS (SELECT 1 FROM tx_memos m WHERE m.network = b.network AND m.tx_hash = b.tx_hash AND m.memo = ?)`)
 	}
 	rows, err := d.db.Query(`
-		SELECT to_address, SUM(COALESCE(ugnot_amount, 0))
-		FROM bank_sends
-		WHERE network = ? AND success AND from_address IN (?`+strings.Repeat(",?", len(senders)-1)+`)
-		GROUP BY to_address`, args...)
+		SELECT b.to_address, SUM(COALESCE(b.ugnot_amount, 0))
+		FROM bank_sends b
+		WHERE b.network = ? AND b.success AND (`+strings.Join(match, " OR ")+`)
+		GROUP BY b.to_address`, args...)
 	if err != nil {
 		return nil, err
 	}

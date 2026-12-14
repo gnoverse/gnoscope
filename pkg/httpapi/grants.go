@@ -41,6 +41,28 @@ const (
 	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is retried soon
 	grantsMeasureTimeout = 15 * time.Minute
 	grantsConcurrency    = 8
+
+	// grantsBalanceConcurrency: the balance column is informational, and a
+	// burst of mainnet reads gets the whole host blocked by rpc.gno.land.
+	grantsBalanceConcurrency = 2
+
+	// grantsRefreshMinInterval: ?refresh=1 is unauthenticated and one run is
+	// thousands of Onyx probes plus hundreds of mainnet reads, so a forced
+	// remeasure starts at most once per interval per server, whoever asks.
+	grantsRefreshMinInterval = 10 * time.Minute
+
+	// grantsFirstBatchHeight: the second tx of the first grant batch on
+	// gnoland1 (2026-12-11). A send index short of it has not seen the batch.
+	grantsFirstBatchHeight = 2209211
+
+	// grantsMaxIndexLag: how far behind the gnoland1 head the send index may
+	// be and still back a script, in blocks. A send in the unindexed tail
+	// counts as not received and is paid again, so the window is a short
+	// slice of the chain, shorter than one run of the script plus a reload
+	// takes. The indexed height is the last indexed call or send, so a quiet
+	// chain reads as lagging too: that refusal is safe, the page says why,
+	// and the next transaction on the chain clears it.
+	grantsMaxIndexLag = 30
 )
 
 // grantsDefaultSenders: the gnokey account the first batch was sent from on
@@ -99,22 +121,39 @@ type grantsJob struct {
 	snap    *grantsSnapshot
 	running bool
 	lastErr string
-	done    atomic.Int64
-	total   atomic.Int64
+
+	// lastForced: when the last ?refresh=1 started a measurement.
+	lastForced time.Time
+	done       atomic.Int64
+	total      atomic.Int64
 }
 
 var grantsState grantsJob
 
-// ensureGrants starts a measurement when there is none or it is stale.
-func (a *API) ensureGrants(force bool) {
+// grantsNow is swapped in tests.
+var grantsNow = time.Now
+
+// ensureGrants starts a measurement when there is none or it is stale. A
+// forced one inside grantsRefreshMinInterval of the last forced one is
+// demoted to a normal load: throttled is then how long until the next.
+func (a *API) ensureGrants(force bool) (throttled time.Duration) {
 	g := &grantsState
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.running {
-		return
+		return 0
 	}
-	if !force && grantsFresh(g.snap, time.Now()) {
-		return
+	now := grantsNow()
+	if force && !g.lastForced.IsZero() {
+		if wait := grantsRefreshMinInterval - now.Sub(g.lastForced); wait > 0 {
+			force, throttled = false, wait
+		}
+	}
+	if !force && grantsFresh(g.snap, now) {
+		return throttled
+	}
+	if force {
+		g.lastForced = now
 	}
 	g.running = true
 	g.done.Store(0)
@@ -135,6 +174,7 @@ func (a *API) ensureGrants(force bool) {
 		g.snap = snap
 		log.Printf("grants: measured %d creators, %d probes, %s", len(snap.Creators), snap.Probes, snap.Took.Round(time.Millisecond))
 	}()
+	return throttled
 }
 
 // grantsFresh: a complete snapshot is kept grantsMeasureTTL, an incomplete
@@ -177,8 +217,30 @@ func parseGasPrice(s string) (gas, ugnot int64, ok bool) {
 	return g, p, true
 }
 
-// grantsProbe is swapped in tests.
-var grantsProbe = fetchABCIQuery
+// grantsProbe, grantsBalance and grantsChainHead are swapped in tests.
+var (
+	grantsProbe     = fetchABCIQuery
+	grantsBalance   = fetchBalanceErr
+	grantsChainHead = func(ctx context.Context, rpcURL string) (int, error) {
+		_, h, err := rpcStatus(ctx, rpcURL)
+		return h, err
+	}
+)
+
+// grantsIndexStale says why the pay network's send index cannot back a
+// script, "" when it can. indexed is the last indexed call or send height,
+// head the chain's latest height (0: unknown).
+func grantsIndexStale(indexed, head int) string {
+	switch {
+	case indexed < grantsFirstBatchHeight:
+		return fmt.Sprintf("the %s send index is at height %d, short of the first grant batch at %d: what was already paid is unknown", grantsPayNetwork, indexed, grantsFirstBatchHeight)
+	case head <= 0:
+		return fmt.Sprintf("the %s chain head could not be read, so how far behind the send index (height %d) is is unknown", grantsPayNetwork, indexed)
+	case head-indexed > grantsMaxIndexLag:
+		return fmt.Sprintf("the %s send index is at height %d, %d blocks behind the head %d (at most %d allowed): sends in those blocks would be paid again", grantsPayNetwork, indexed, head-indexed, head, grantsMaxIndexLag)
+	}
+	return ""
+}
 
 func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	start := time.Now()
@@ -203,21 +265,20 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 		snap.Incomplete = append(snap.Incomplete, what+": "+err.Error())
 		incMu.Unlock()
 	}
-	if pay != "" {
-		s, err := probe(ctx, pay, "auth/gasprice", "")
-		switch {
-		case err == nil:
-			if gas, p, ok := parseGasPrice(s); ok {
-				snap.GasPriceGas, snap.GasPriceUgnot = gas, p
-			} else {
-				incomplete("gas price", fmt.Errorf("unreadable auth/gasprice %q", s))
-			}
-		case !isDefinitive(err):
-			incomplete("gas price", err)
-		}
+	// Both prices must come from the chain: a default is a guess, and a
+	// script built on a guess pays the wrong amounts. Any failure, no RPC
+	// at all included, marks the measurement incomplete, so no script.
+	if pay == "" {
+		incomplete("gas price", fmt.Errorf("no verified RPC endpoint for %s, default %d ugnot per %d gas used", grantsPayNetwork, snap.GasPriceUgnot, snap.GasPriceGas))
+	} else if s, err := probe(ctx, pay, "auth/gasprice", ""); err != nil {
+		incomplete("gas price", err)
+	} else if gas, p, ok := parseGasPrice(s); ok {
+		snap.GasPriceGas, snap.GasPriceUgnot = gas, p
+	} else {
+		incomplete("gas price", fmt.Errorf("unreadable auth/gasprice %q", s))
 	}
 	snap.StoragePrice, snap.StorageSource = a.storagePriceFor(ctx, grantsPayNetwork)
-	if pay != "" && snap.StorageSource != "chain" {
+	if snap.StorageSource != "chain" {
 		// The mainnet param is set: "default" here means the read failed, and
 		// storagePriceFor cached that. Drop it so the next measurement asks again.
 		priceCache.mu.Lock()
@@ -364,7 +425,7 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	if pay != "" {
 		g.total.Add(int64(len(addrs)))
 		eg, ectx := errgroup.WithContext(ctx)
-		eg.SetLimit(grantsConcurrency)
+		eg.SetLimit(grantsBalanceConcurrency)
 		for _, addr := range addrs {
 			eg.Go(func() error {
 				defer g.done.Add(1)
@@ -372,7 +433,7 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 				// balance still failing after retries shows as unknown.
 				bal, err := withRetry(ectx, func() (string, error) {
 					probes.Add(1)
-					return fetchBalanceErr(ectx, addr, pay)
+					return grantsBalance(ectx, addr, pay)
 				})
 				if err == nil {
 					mu.Lock()
@@ -525,18 +586,30 @@ type grantsView struct {
 	Query          string
 	SourceNet      string
 	PayNet         string
+
+	// IndexedHeight is the last indexed call or send on PayNet, ChainHead the
+	// chain's head (0: unknown). IndexStale, non-empty, withholds the script.
+	IndexedHeight int
+	ChainHead     int
+	IndexStale    string
+
+	// RefreshNote: a ?refresh=1 inside grantsRefreshMinInterval was ignored.
+	RefreshNote string
 }
 
 // HandleGrants serves GET /grants. Query: sort, desc, min (GNOT), senders,
 // from, funder, refresh=1 to remeasure, format=sh for the script alone.
 func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	a.ensureGrants(q.Get("refresh") == "1")
+	throttled := a.ensureGrants(q.Get("refresh") == "1")
 
 	g := &grantsState
 	g.mu.Lock()
 	v := grantsView{Running: g.running, Err: g.lastErr, Snap: g.snap, SourceNet: grantsSourceNetwork, PayNet: grantsPayNetwork}
 	g.mu.Unlock()
+	if throttled > 0 {
+		v.RefreshNote = fmt.Sprintf("A forced remeasure runs at most once every %s; the next one is possible in %s. Showing the current measurement.", grantsRefreshMinInterval, throttled.Round(time.Second))
+	}
 	v.Done, v.Total = g.done.Load(), g.total.Load()
 
 	v.Sort = q.Get("sort")
@@ -575,7 +648,30 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if v.Snap != nil {
-		received, err := a.db.GrantsReceived(grantsPayNetwork, senders)
+		// Received is only as good as the send index: a fresh or lagging one
+		// reads 0 and the script would pay everyone again. Check it against
+		// the chain head before trusting it.
+		h, err := a.db.LastCallOrSendHeight(r.Context(), grantsPayNetwork)
+		if err != nil {
+			http.Error(w, "reading the send index height: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if h != nil {
+			v.IndexedHeight = *h
+		}
+		if pay := a.rpcURLFor(grantsPayNetwork); pay != "" {
+			hctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			if head, err := grantsChainHead(hctx, pay); err == nil {
+				v.ChainHead = head
+			}
+			cancel()
+		}
+		v.IndexStale = grantsIndexStale(v.IndexedHeight, v.ChainHead)
+
+		// Senders are the listed keys plus the from address; on top of them
+		// any send in a tx carrying the grant memo counts, whoever signed it,
+		// so a batch from a key no longer listed is not paid twice.
+		received, err := a.db.GrantsReceived(grantsPayNetwork, senders, grants.Memo)
 		if err != nil {
 			http.Error(w, "reading grant sends: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -598,8 +694,9 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		sortGrantRows(v.Rows, v.Sort, v.Desc)
 		v.Incomplete = v.Snap.Incomplete
 		// No script from partial numbers: an incomplete row's delta is a
-		// lower bound, and a batch built on it underpays.
-		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 {
+		// lower bound, and a batch built on it underpays. None from a stale
+		// send index either: its received is too low, and that overpays.
+		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 && v.IndexStale == "" {
 			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay}
 			if grants.AddrRe.MatchString(v.Funder) || v.Funder == "" {
 				s, err := grants.Script(plan)
@@ -622,6 +719,10 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("no script: the measurement is incomplete, %d probes failed transiently (rate limit, 5xx or timeout) after retries, so the amounts due are too low. Load %s?refresh=1 to measure again.", n, GrantsPath), http.StatusConflict)
 			return
 		}
+		if v.IndexStale != "" {
+			http.Error(w, "no script: "+v.IndexStale+". What was already received would be read too low and paid again; retry once the index has caught up.", http.StatusConflict)
+			return
+		}
 		if v.Script == "" {
 			http.Error(w, "no script: measurement not ready, no positive delta, or no valid from address", http.StatusConflict)
 			return
@@ -640,7 +741,7 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	v.Query = keep.Encode()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Robots-Tag", "noindex")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	if err := grantsTmpl.Execute(w, v); err != nil {
 		log.Printf("grants: render: %v", err)
 	}
@@ -682,7 +783,7 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 const grantsHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
+<meta name="robots" content="noindex,nofollow">
 {{if .Running}}<meta http-equiv="refresh" content="5">{{end}}
 <title>Gas grants · gnoscope</title>
 <style>
@@ -706,7 +807,10 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 <p class="muted">Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>. A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta is what is still owed, rounded up to 50.</p>
 {{if .Running}}<p>Measuring… {{.Done}} of {{.Total}} probes ({{pct .Done .Total}}%). This page refreshes itself.</p>{{end}}
 {{if .Err}}<p class="err">Last measurement failed: {{.Err}}</p>{{end}}
-{{with .Snap}}<p class="muted">Measured {{.At.UTC.Format "2006-01-02 15:04 UTC"}} in {{secs .Took}}, {{.Probes}} RPC probes, {{.LatestPackages}} latest of {{.AllPackages}} packages. Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}). <a href="?refresh=1">Measure again</a></p>{{end}}
+{{with .Snap}}<p class="muted">Measured {{.At.UTC.Format "2006-01-02 15:04 UTC"}} in {{secs .Took}}, {{.Probes}} RPC probes, {{.LatestPackages}} latest of {{.AllPackages}} packages. Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}). <a href="?refresh=1" rel="nofollow">Measure again</a></p>{{end}}
+{{if .RefreshNote}}<p class="muted">{{.RefreshNote}}</p>{{end}}
+{{if .Snap}}<p class="muted">{{.PayNet}} send index at height {{.IndexedHeight}}, chain head {{if .ChainHead}}{{.ChainHead}}{{else}}unknown{{end}}.</p>{{end}}
+{{if .IndexStale}}<div class="banner err" role="alert"><b>Send index stale: no script.</b> {{.IndexStale}}. Received amounts would be read too low and paid again. Reload once the index has caught up.</div>{{end}}
 
 {{if .Snap}}
 <div class="tiles">
@@ -727,20 +831,21 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 <input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
 <label for="funder">Funded from (informational, in the script header)</label>
 <input id="funder" name="funder" value="{{.Funder}}">
-<label for="senders">Grant senders: sends from these to an address count as received (the sending address is added)</label>
+<label for="senders">Grant senders: sends from these to an address count as received (the sending address is added, and any send in a transaction with memo "Gnome Tavern gas grant" counts whoever signed it)</label>
 <textarea id="senders" name="senders" rows="3">{{.SendersText}}</textarea>
 <p><button type="submit">Update</button></p>
 {{range .FormErrors}}<p class="err">{{.}}</p>{{end}}
 </form>
 
 {{if .Incomplete}}
-<div class="banner err" role="alert"><b>Incomplete measurement: {{len .Incomplete}} probes failed transiently</b> (rate limit, 5xx or timeout) after retries. Rows marked incomplete are lower bounds, and no script is generated from them. <a href="?refresh=1">Measure again</a>
+<div class="banner err" role="alert"><b>Incomplete measurement: {{len .Incomplete}} probes failed transiently</b> (rate limit, 5xx or timeout) after retries. Rows marked incomplete are lower bounds, and no script is generated from them. <a href="?refresh=1" rel="nofollow">Measure again</a>
 <details><summary>failed probes</summary>{{range .Incomplete}}<small class="p">{{.}}</small>{{end}}</details></div>
 {{end}}
 
 {{if .Incomplete}}{{if .Snap}}<p class="err">Script withheld until the measurement is complete.</p>{{end}}
+{{else if .IndexStale}}<p class="err">Script withheld until the {{.PayNet}} send index is current.</p>
 {{else if .Script}}
-<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh">Download script</a></p>
+<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh" rel="nofollow">Download script</a></p>
 <pre>{{.Script}}</pre>
 {{else if .Snap}}<p class="muted">Fill in the sending gnokey address to get the script for every positive delta.</p>{{end}}
 

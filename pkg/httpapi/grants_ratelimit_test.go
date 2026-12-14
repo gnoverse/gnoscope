@@ -53,6 +53,7 @@ func TestGrantsRateLimited(t *testing.T) {
 			db.SetConfiguredNetworks(nets)
 			a := NewAPI(db, map[string]*indexer.Client{}, nets, analyzer.NewAnalyzer(db))
 			a.setRPCVerified(grantsSourceNetwork, "fake://onyx")
+			grantsTestPay(t, a, db, grantsTestHead, grantsTestHead)
 			when := time.Now().UTC().Format(time.RFC3339)
 			if err := db.UpsertPackage(grantsSourceNetwork, target, "x", grantA, "T2", 20, when, true, 1); err != nil {
 				t.Fatal(err)
@@ -64,6 +65,9 @@ func TestGrantsRateLimited(t *testing.T) {
 			var mu sync.Mutex
 			calls := 0
 			grantsProbe = func(_ context.Context, _, path, data string) (string, error) {
+				if path == "auth/gasprice" {
+					return grantsTestGasPrice, nil
+				}
 				if path == tc.probe && strings.HasPrefix(data, target) {
 					mu.Lock()
 					calls++

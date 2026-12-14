@@ -224,8 +224,11 @@ func Script(p Plan) (string, error) {
 }
 
 // scriptTemplate is the first batch's script (ref test2.sh, rendered from
-// the artifact's generator) with two changes: the payments are deltas, and
-// the state directory is keyed by the list as well as the sender.
+// the artifact's generator) with three changes: the payments are deltas, the
+// state directory is keyed by the list as well as the sender, and a batch is
+// marked pending-$b with its signing sequence before broadcast, so a rerun
+// after a broadcast that timed out but landed marks it done from the chain's
+// sequence instead of paying it again.
 const scriptTemplate = `#!/usr/bin/env bash
 # Gnome Tavern gas grants, next batch: what each address is still owed.
 # @N@ payments, @TOTAL@ GNOT, @TXS@ transactions, from @FROM@ on @CHAIN@,
@@ -253,7 +256,7 @@ have="$(balance)"; have="${have:-0}"
 n="$(grep -c . "$STATE/list.txt")"
 total="$(awk '{ s += $2 } END { print s }' "$STATE/list.txt")"
 echo "Balance of $FROM: $(( have / 1000000 )) GNOT. Needed for grants and fees: $(( NEED_UGNOT / 1000000 + 1 )) GNOT."
-if ls "$STATE"/done-* >/dev/null 2>&1; then echo "Finished batches found: $(ls "$STATE" | grep -c '^done-'), they will be skipped."
+if ls "$STATE"/done-* >/dev/null 2>&1 || ls "$STATE"/pending-* >/dev/null 2>&1; then echo "Earlier run found: $(ls "$STATE" | grep -c '^done-') finished, $(ls "$STATE" | grep -c '^pending-') pending batches; finished ones are skipped, pending ones checked against the chain."
 elif [ "$have" -lt "$NEED_UGNOT" ]; then echo "Not enough GNOT yet: send @FUND@ GNOT to $FROM first." >&2; exit 1; fi
 echo "About to send $total GNOT in $n payments, in batches of $BATCH."
 read -r -p "Type yes to continue: " ok
@@ -262,6 +265,8 @@ read -r -p "Type yes to continue: " ok
 acct="$(gnokey query "auth/accounts/$FROM" -remote "$REMOTE")"
 num="$(printf '%s' "$acct" | grep -o '"account_number": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
 seq="$(printf '%s' "$acct" | grep -o '"sequence": *"[0-9]*"' | grep -o '[0-9][0-9]*' | head -1)"
+case "$num" in ''|*[!0-9]*) echo "Could not read the account number of $FROM: '$num'." >&2; exit 1;; esac
+case "$seq" in ''|*[!0-9]*) echo "Could not read the sequence of $FROM: '$seq'. A pending batch is checked against it, so nothing is sent without it." >&2; exit 1;; esac
 echo "Account number $num, sequence $seq."
 
 rm -f "$STATE"/batch-??
@@ -269,6 +274,22 @@ split -l "$BATCH" -d "$STATE/list.txt" "$STATE/batch-"
 for f in "$STATE"/batch-??; do
   b="$(basename "$f")"
   if [ -e "$STATE/done-$b" ]; then echo "$b already sent: $(cat "$STATE/done-$b")"; continue; fi
+  # pending-$b holds the sequence $b was signed with, written before its
+  # broadcast. A broadcast can time out while the tx still commits. The
+  # account sequence only moves past that number if a tx signed with it
+  # landed, so the chain says whether $b was paid. A rerun re-signs with the
+  # same sequence, so at most one of the two copies can ever commit.
+  if [ -e "$STATE/pending-$b" ]; then
+    psent="$(cat "$STATE/pending-$b")"
+    case "$psent" in ''|*[!0-9]*) echo "$STATE/pending-$b is not a sequence number: '$psent'. Check $FROM by hand." >&2; exit 1;; esac
+    if [ "$seq" -gt "$psent" ]; then
+      echo "$b: broadcast earlier with sequence $psent, account now at $seq: it landed, marking it done."
+      echo "landed with sequence $psent, hash not recorded (broadcast timed out)" > "$STATE/done-$b"
+      rm -f "$STATE/pending-$b"
+      continue
+    fi
+    echo "$b: broadcast earlier with sequence $psent did not land (account still at $seq), signing it again."
+  fi
   count="$(grep -c . "$f")"
   gas=$(( (930000 + 309000 * count) * 115 / 100 ))
   fee=$(( gas * 15 / 10000 + 1 ))
@@ -280,10 +301,12 @@ for f in "$STATE"/batch-??; do
   echo "$b: $count payments, gas $gas, fee $fee ugnot, sequence $seq."
   gnokey sign -tx-path "$f.json" -chainid "$CHAIN" -account-number "$num" -account-sequence "$seq" "$KEY"
   gnokey broadcast -dry-run -remote "$REMOTE" "$f.json"
+  echo "$seq" > "$STATE/pending-$b"
   out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"
   echo "$out"
   hash="$(printf '%s' "$out" | awk '/TX HASH/ { print $3 }')"
   echo "${hash:-broadcast, hash not printed}" > "$STATE/done-$b"
+  rm -f "$STATE/pending-$b"
   seq=$(( seq + 1 ))
 done
 echo "Done. Transactions:"; for d in "$STATE"/done-*; do echo "  $(basename "$d"): $(cat "$d")"; done

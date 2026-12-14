@@ -3,7 +3,9 @@ package grants
 import (
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -150,5 +152,134 @@ func TestScriptRefuses(t *testing.T) {
 		if _, err := Script(tc.p); err == nil {
 			t.Errorf("%s: Script accepted %+v", tc.name, tc.p)
 		}
+	}
+}
+
+// A broadcast can time out while its tx commits. The script must write
+// pending-$b with the signing sequence before broadcasting, and a rerun must
+// mark that batch done when the chain's sequence moved past it, instead of
+// signing and paying it again.
+func TestScriptPendingTemplate(t *testing.T) {
+	for _, want := range []string{
+		`echo "$seq" > "$STATE/pending-$b"
+  out="$(gnokey broadcast -remote "$REMOTE" "$f.json")"`,
+		`if [ -e "$STATE/pending-$b" ]; then`,
+		`if [ "$seq" -gt "$psent" ]; then`,
+		`> "$STATE/done-$b"
+      rm -f "$STATE/pending-$b"
+      continue`,
+		`case "$seq" in ''|*[!0-9]*)`,
+	} {
+		if !strings.Contains(scriptTemplate, want) {
+			t.Errorf("script template lacks %q", want)
+		}
+	}
+	// The pending check comes before signing, the pending write before the
+	// real broadcast.
+	tpl := scriptTemplate
+	if strings.Index(tpl, `if [ -e "$STATE/pending-$b" ]`) > strings.Index(tpl, "gnokey sign") {
+		t.Error("pending check after gnokey sign")
+	}
+	if strings.Index(tpl, `> "$STATE/pending-$b"`) > strings.Index(tpl, `out="$(gnokey broadcast -remote`) {
+		t.Error("pending written after the broadcast")
+	}
+}
+
+// fakeGnokey stands in for gnokey: the account sequence lives in a file, and
+// a broadcast either lands and answers (ok), lands and times out (late), or
+// times out without landing (lost).
+const fakeGnokey = `#!/usr/bin/env bash
+d="$FAKE_DIR"
+case "$1" in
+list) echo "0. grants (local) - addr: $FAKE_FROM pub: gpub1x, path: <nil>";;
+query)
+  case "$2" in
+  bank/*) echo 'data: "999999999999ugnot"';;
+  auth/*) printf '{"account_number": "7", "sequence": "%s"}\n' "$(cat "$d/seq")";;
+  esac;;
+sign)
+  while [ $# -gt 0 ]; do if [ "$1" = -account-sequence ]; then echo "$2" >> "$d/signed"; fi; shift; done;;
+broadcast)
+  if [ "$2" = -dry-run ]; then exit 0; fi
+  echo x >> "$d/broadcasts"
+  mode="$(cat "$d/mode")"
+  if [ "$mode" != lost ]; then echo $(( $(cat "$d/seq") + 1 )) > "$d/seq"; fi
+  if [ "$mode" = ok ]; then echo "TX HASH:    H$(cat "$d/seq")"; exit 0; fi
+  echo "timed out" >&2; exit 1;;
+esac
+`
+
+// The script run for real against a fake gnokey: the double payment the
+// pending marker exists to prevent, and the re-sign it must still allow.
+func TestScriptPendingRerun(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		first      string // broadcast mode of the first run
+		broadcasts int    // real broadcasts after both runs
+		signed     string // sequences signed with, in order
+	}{
+		{"timed out but landed: rerun marks done, no second payment", "late", 1, "5\n"},
+		{"timed out and lost: rerun re-signs with the same sequence", "lost", 2, "5\n5\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			must(t, os.MkdirAll(bin, 0o755))
+			must(t, os.WriteFile(filepath.Join(bin, "gnokey"), []byte(fakeGnokey), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "script.sh"), []byte(sh), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("5\n"), 0o644))
+			run := func(mode string) error {
+				must(t, os.WriteFile(filepath.Join(dir, "mode"), []byte(mode), 0o644))
+				cmd := exec.Command(bash, filepath.Join(dir, "script.sh"))
+				cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + dir, "KEY=grants", "FAKE_DIR=" + dir, "FAKE_FROM=" + from}
+				cmd.Stdin = strings.NewReader("yes\n")
+				out, err := cmd.CombinedOutput()
+				t.Logf("%s run:\n%s", mode, out)
+				return err
+			}
+			if err := run(tc.first); err == nil {
+				t.Fatal("first run: a timed-out broadcast did not stop the script")
+			}
+			state := filepath.Join(dir, ".gnome-tavern-grants", from)
+			pend, _ := filepath.Glob(filepath.Join(state, "*", "pending-batch-00"))
+			if len(pend) != 1 {
+				t.Fatalf("no pending marker after a timed-out broadcast: %v", pend)
+			}
+			if b, _ := os.ReadFile(pend[0]); strings.TrimSpace(string(b)) != "5" {
+				t.Errorf("pending marker = %q, want the signing sequence 5", b)
+			}
+			if err := run("ok"); err != nil {
+				t.Fatalf("rerun failed: %v", err)
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, "broadcasts"))
+			if n := strings.Count(string(b), "x"); n != tc.broadcasts {
+				t.Errorf("broadcasts = %d, want %d", n, tc.broadcasts)
+			}
+			if s, _ := os.ReadFile(filepath.Join(dir, "signed")); string(s) != tc.signed {
+				t.Errorf("signed with sequences %q, want %q", s, tc.signed)
+			}
+			if p, _ := filepath.Glob(filepath.Join(state, "*", "pending-*")); len(p) != 0 {
+				t.Errorf("pending markers left after the rerun: %v", p)
+			}
+			if d, _ := filepath.Glob(filepath.Join(state, "*", "done-batch-00")); len(d) != 1 {
+				t.Error("batch not marked done after the rerun")
+			}
+		})
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

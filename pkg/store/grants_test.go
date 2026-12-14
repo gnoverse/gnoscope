@@ -47,14 +47,14 @@ func TestGrantQueries(t *testing.T) {
 		t.Errorf("package without a stored tx should have gas 0, got %d", pkgs[0].GasUsed)
 	}
 
-	got, err := db.GrantsReceived("gnoland1", []string{"g1grant"})
+	got, err := db.GrantsReceived("gnoland1", []string{"g1grant"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got["g1a"] != 50000000 {
 		t.Errorf("received = %d, want 50000000 (failed sends, other senders and other networks left out)", got["g1a"])
 	}
-	if got, _ := db.GrantsReceived("gnoland1", nil); len(got) != 0 {
-		t.Errorf("no senders should receive nothing, got %v", got)
+	if got, _ := db.GrantsReceived("gnoland1", nil, ""); len(got) != 0 {
+		t.Errorf("no senders and no memo should receive nothing, got %v", got)
 	}
 }
