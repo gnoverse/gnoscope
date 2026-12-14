@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http/httptest"
 	"strings"
@@ -68,7 +67,7 @@ func TestGrantsPage(t *testing.T) {
 		callsMu.Unlock()
 		switch {
 		case path == "vm/qrender" && data == "gno.land/r/b/broken:":
-			return "", fmt.Errorf("abci error: Render not declared")
+			return "", &abciError{Err: "Render not declared"}
 		case path == "vm/qstorage" && data == "gno.land/r/a/game/v2":
 			return "storage: 600000, deposit: 60000000", nil
 		case path == "vm/qstorage" && data == "gno.land/p/a/lib":

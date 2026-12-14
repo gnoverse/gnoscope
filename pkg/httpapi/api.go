@@ -906,6 +906,10 @@ func fetchBalanceErr(ctx context.Context, addr, rpcURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A 429 with a JSON body would otherwise decode to an empty Data, "0".
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", newRPCStatusError(resp, body)
+	}
 	var result struct {
 		Result struct {
 			Response struct {

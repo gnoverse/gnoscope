@@ -38,6 +38,7 @@ const (
 	grantsSourceNetwork  = "onyx"     // where the realms were published
 	grantsPayNetwork     = "gnoland1" // where grants are paid
 	grantsMeasureTTL     = 30 * time.Minute
+	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is retried soon
 	grantsMeasureTimeout = 15 * time.Minute
 	grantsConcurrency    = 8
 )
@@ -64,16 +65,23 @@ type grantPkgMeasure struct {
 	TxHash     string
 	CostUgnot  int64
 	ProbeError string
+	// Incomplete: a probe failed transiently (429, 5xx, timeout) even after
+	// retries, so whether the package works is unknown. Never Working.
+	Incomplete bool
 }
 
 type grantCreator struct {
-	Addr      string
-	Packages  []grantPkgMeasure // counted packages only
-	CostUgnot int64
-	Balance   string // mainnet coin string, "" when unknown
+	Addr       string
+	Packages   []grantPkgMeasure // counted packages only
+	CostUgnot  int64
+	Balance    string   // mainnet coin string, "" when unknown
+	Incomplete []string // latest packages whose measurement did not get through
 }
 
 type grantsSnapshot struct {
+	// Incomplete has one line per probe that was still failing transiently
+	// after retries. Non-empty: the totals are lower bounds, no script.
+	Incomplete     []string
 	Creators       []grantCreator
 	Probes         int // RPC round trips the measurement made
 	Took           time.Duration
@@ -105,7 +113,7 @@ func (a *API) ensureGrants(force bool) {
 	if g.running {
 		return
 	}
-	if !force && g.snap != nil && time.Since(g.snap.At) < grantsMeasureTTL {
+	if !force && grantsFresh(g.snap, time.Now()) {
 		return
 	}
 	g.running = true
@@ -127,6 +135,19 @@ func (a *API) ensureGrants(force bool) {
 		g.snap = snap
 		log.Printf("grants: measured %d creators, %d probes, %s", len(snap.Creators), snap.Probes, snap.Took.Round(time.Millisecond))
 	}()
+}
+
+// grantsFresh: a complete snapshot is kept grantsMeasureTTL, an incomplete
+// one only grantsIncompleteTTL, so the next page load after that remeasures.
+func grantsFresh(s *grantsSnapshot, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	ttl := grantsMeasureTTL
+	if len(s.Incomplete) > 0 {
+		ttl = grantsIncompleteTTL
+	}
+	return now.Sub(s.At) < ttl
 }
 
 var storageBytesRe = regexp.MustCompile(`storage:\s*(\d+)`)
@@ -169,18 +190,41 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	}
 	snap := &grantsSnapshot{GasPriceGas: 1000, GasPriceUgnot: 1}
 	var probes atomic.Int64
-	probe := func(rpc, path, data string) (string, error) {
-		probes.Add(1)
-		return grantsProbe(ctx, rpc, path, data)
+	// probe retries transient failures; each attempt counts as a round trip.
+	probe := func(ctx context.Context, rpc, path, data string) (string, error) {
+		return withRetry(ctx, func() (string, error) {
+			probes.Add(1)
+			return grantsProbe(ctx, rpc, path, data)
+		})
+	}
+	var incMu sync.Mutex
+	incomplete := func(what string, err error) {
+		incMu.Lock()
+		snap.Incomplete = append(snap.Incomplete, what+": "+err.Error())
+		incMu.Unlock()
 	}
 	if pay != "" {
-		if s, err := probe(pay, "auth/gasprice", ""); err == nil {
+		s, err := probe(ctx, pay, "auth/gasprice", "")
+		switch {
+		case err == nil:
 			if gas, p, ok := parseGasPrice(s); ok {
 				snap.GasPriceGas, snap.GasPriceUgnot = gas, p
+			} else {
+				incomplete("gas price", fmt.Errorf("unreadable auth/gasprice %q", s))
 			}
+		case !isDefinitive(err):
+			incomplete("gas price", err)
 		}
 	}
 	snap.StoragePrice, snap.StorageSource = a.storagePriceFor(ctx, grantsPayNetwork)
+	if pay != "" && snap.StorageSource != "chain" {
+		// The mainnet param is set: "default" here means the read failed, and
+		// storagePriceFor cached that. Drop it so the next measurement asks again.
+		priceCache.mu.Lock()
+		delete(priceCache.by, grantsPayNetwork)
+		priceCache.mu.Unlock()
+		incomplete("storage price", fmt.Errorf("vm:p:storage_price not read from %s, default %d used", grantsPayNetwork, snap.StoragePrice))
+	}
 
 	rows, err := a.db.GrantPackages(grantsSourceNetwork)
 	if err != nil {
@@ -210,27 +254,30 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 					return ectx.Err()
 				}
 				m := &grantPkgMeasure{Path: p.Path, IsRealm: realm}
-				ok := true
+				// A package has no Render to call: existence is vm/qfile
+				// answering for its directory.
+				exist, data := "vm/qrender", p.Path+":"
 				if !realm {
-					// A package has no Render to call: existence is vm/qfile
-					// answering for its directory.
-					if _, err := probe(src, "vm/qfile", p.Path); err != nil {
-						ok, m.ProbeError = false, err.Error()
+					exist, data = "vm/qfile", p.Path
+				}
+				// Only the chain's own answer may drop a package; a query that
+				// did not get through leaves it incomplete.
+				fail := func(path string, err error) {
+					m.ProbeError = path + ": " + err.Error()
+					if !isDefinitive(err) {
+						m.Incomplete = true
+						incomplete(path+" "+p.Path, err)
 					}
+				}
+				if _, err := probe(ectx, src, exist, data); err != nil {
+					fail(exist, err)
+				} else if s, err := probe(ectx, src, "vm/qstorage", p.Path); err != nil {
+					fail("vm/qstorage", err)
+				} else if b, parsed := parseQStorage(s); !parsed {
+					fail("vm/qstorage", fmt.Errorf("unreadable answer %q", s))
 				} else {
-					if _, err := probe(src, "vm/qrender", p.Path+":"); err != nil {
-						ok, m.ProbeError = false, err.Error()
-					}
+					m.Bytes, m.Working = b, true
 				}
-				if ok {
-					s, err := probe(src, "vm/qstorage", p.Path)
-					if b, parsed := parseQStorage(s); err == nil && parsed {
-						m.Bytes = b
-					} else if err != nil {
-						ok, m.ProbeError = false, err.Error()
-					}
-				}
-				m.Working = ok
 				mu.Lock()
 				measured[p.Path] = m
 				mu.Unlock()
@@ -258,7 +305,9 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	wanted := map[string]bool{}
 	var libs []grants.Pkg
 	for _, p := range realms {
-		if !measured[p.Path].Working {
+		// An incomplete realm's libraries are measured too: the realm may
+		// well count once a refresh gets through.
+		if m := measured[p.Path]; !m.Working && !m.Incomplete {
 			continue
 		}
 		for _, imp := range rows[byPath[p.Path]].Imports {
@@ -278,6 +327,15 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	seenTx := map[string]bool{}
 	for _, p := range latest {
 		m := measured[p.Path]
+		if m != nil && m.Incomplete {
+			c := by[p.Creator]
+			if c == nil {
+				c = &grantCreator{Addr: p.Creator}
+				by[p.Creator] = c
+			}
+			c.Incomplete = append(c.Incomplete, p.Path)
+			continue
+		}
 		if m == nil || !m.Working {
 			continue
 		}
@@ -310,8 +368,12 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 		for _, addr := range addrs {
 			eg.Go(func() error {
 				defer g.done.Add(1)
-				probes.Add(1)
-				bal, err := fetchBalanceErr(ectx, addr, pay)
+				// Informational only (the due amount does not use it): a
+				// balance still failing after retries shows as unknown.
+				bal, err := withRetry(ectx, func() (string, error) {
+					probes.Add(1)
+					return fetchBalanceErr(ectx, addr, pay)
+				})
 				if err == nil {
 					mu.Lock()
 					by[addr].Balance = bal
@@ -325,6 +387,7 @@ func (a *API) measureGrants(ctx context.Context) (*grantsSnapshot, error) {
 	for _, a := range addrs {
 		snap.Creators = append(snap.Creators, *by[a])
 	}
+	sort.Strings(snap.Incomplete)
 	snap.Probes = int(probes.Load())
 	snap.At = time.Now()
 	snap.Took = time.Since(start)
@@ -340,13 +403,16 @@ type grantRow struct {
 	Received  int64
 	Delta     int64
 	Balance   string
+	// Incomplete lists packages whose probes never got through: cost, due
+	// and delta are then lower bounds.
+	Incomplete []string
 }
 
 // grantRows applies the rule to a snapshot and what was received.
 func grantRows(snap *grantsSnapshot, received map[string]int64) []grantRow {
 	out := make([]grantRow, 0, len(snap.Creators))
 	for _, c := range snap.Creators {
-		r := grantRow{Addr: c.Addr, CostUgnot: c.CostUgnot, Received: received[c.Addr], Balance: c.Balance}
+		r := grantRow{Addr: c.Addr, CostUgnot: c.CostUgnot, Received: received[c.Addr], Balance: c.Balance, Incomplete: c.Incomplete}
 		for _, p := range c.Packages {
 			r.Realms = append(r.Realms, p.Path)
 		}
@@ -447,6 +513,7 @@ type grantsView struct {
 	From           string
 	Funder         string
 	FormErrors     []string
+	Incomplete     []string
 	TotalCost      int64
 	TotalDue       int64
 	TotalReceived  int64
@@ -529,7 +596,10 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sortGrantRows(v.Rows, v.Sort, v.Desc)
-		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 {
+		v.Incomplete = v.Snap.Incomplete
+		// No script from partial numbers: an incomplete row's delta is a
+		// lower bound, and a batch built on it underpays.
+		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 {
 			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay}
 			if grants.AddrRe.MatchString(v.Funder) || v.Funder == "" {
 				s, err := grants.Script(plan)
@@ -548,6 +618,10 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if q.Get("format") == "sh" {
+		if n := len(v.Incomplete); n > 0 {
+			http.Error(w, fmt.Sprintf("no script: the measurement is incomplete, %d probes failed transiently (rate limit, 5xx or timeout) after retries, so the amounts due are too low. Load %s?refresh=1 to measure again.", n, GrantsPath), http.StatusConflict)
+			return
+		}
 		if v.Script == "" {
 			http.Error(w, "no script: measurement not ready, no positive delta, or no valid from address", http.StatusConflict)
 			return
@@ -624,7 +698,8 @@ form{background:#fff;border:1px solid #e3e3e3;padding:12px;margin:12px 0}
 label{display:block;margin:6px 0 2px;font-weight:600}
 input,textarea{font:13px ui-monospace,monospace;width:100%;max-width:560px;box-sizing:border-box}
 pre{background:#111;color:#eee;padding:12px;overflow:auto;max-height:480px;font-size:12px}
-.err{color:#a40000} small.p{display:block;color:#666;font:12px ui-monospace,monospace}
+.err{color:#a40000} .banner{border:2px solid #a40000;background:#fff3f3;padding:8px 12px;margin:12px 0}
+small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 @media (prefers-color-scheme:dark){body{background:#151515;color:#ddd}table,.tile,form{background:#1d1d1d;border-color:#333}th,td{border-color:#333}a{color:#7ab7ff}.muted,small.p{color:#999}}
 </style></head><body>
 <h1>Gnome Tavern gas grants: next batch</h1>
@@ -658,7 +733,13 @@ pre{background:#111;color:#eee;padding:12px;overflow:auto;max-height:480px;font-
 {{range .FormErrors}}<p class="err">{{.}}</p>{{end}}
 </form>
 
-{{if .Script}}
+{{if .Incomplete}}
+<div class="banner err" role="alert"><b>Incomplete measurement: {{len .Incomplete}} probes failed transiently</b> (rate limit, 5xx or timeout) after retries. Rows marked incomplete are lower bounds, and no script is generated from them. <a href="?refresh=1">Measure again</a>
+<details><summary>failed probes</summary>{{range .Incomplete}}<small class="p">{{.}}</small>{{end}}</details></div>
+{{end}}
+
+{{if .Incomplete}}{{if .Snap}}<p class="err">Script withheld until the measurement is complete.</p>{{end}}
+{{else if .Script}}
 <p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh">Download script</a></p>
 <pre>{{.Script}}</pre>
 {{else if .Snap}}<p class="muted">Fill in the sending gnokey address to get the script for every positive delta.</p>{{end}}
@@ -676,7 +757,7 @@ pre{background:#111;color:#eee;padding:12px;overflow:auto;max-height:480px;font-
 </tr></thead><tbody>
 {{range .Rows}}<tr>
 <td><a href="/address/{{.Addr}}?network={{$.SourceNet}}">{{.Addr}}</a><br><a class="muted" href="/address/{{.Addr}}?network={{$.PayNet}}">on {{$.PayNet}}</a></td>
-<td>{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}</td>
+<td>{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}{{if .Incomplete}}<b class="err">incomplete</b>{{range .Incomplete}}<small class="p err">{{.}} (not measured)</small>{{end}}{{end}}</td>
 <td class="n">{{gnot .CostUgnot}}</td>
 <td class="n">{{num .Due}}</td>
 <td class="n">{{gnot .Received}}</td>
