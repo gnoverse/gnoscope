@@ -55,14 +55,12 @@ const (
 	// gnoland1 (2026-12-11). A send index short of it has not seen the batch.
 	grantsFirstBatchHeight = 2209211
 
-	// grantsMaxIndexLag: how far behind the gnoland1 head the send index may
-	// be and still back a script, in blocks. A send in the unindexed tail
-	// counts as not received and is paid again, so the window is a short
-	// slice of the chain, shorter than one run of the script plus a reload
-	// takes. The indexed height is the last indexed call or send, so a quiet
-	// chain reads as lagging too: that refusal is safe, the page says why,
-	// and the next transaction on the chain clears it.
-	grantsMaxIndexLag = 30
+	// grantsMaxIndexLag: how far the send index (max of the last call/send and
+	// the walked-through cursor, which a quiet chain keeps near the head) may
+	// trail the gnoland1 head and still back a script, in blocks: two 30s
+	// SyncAll periods (main.go ticker) at 3.51 s/block (rpc.gno.land, blocks
+	// 2285873..2286873 spanned 3511 s on 2026-12-14), 60/3.51 = 17.1, so 18.
+	grantsMaxIndexLag = 18
 )
 
 // grantsDefaultSenders: the gnokey account the first batch was sent from on
@@ -658,6 +656,16 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		}
 		if h != nil {
 			v.IndexedHeight = *h
+		}
+		// On a quiet chain the last send sits far below the head while the sync
+		// is current; the walked-through cursor is what says so.
+		walked, ok, err := a.db.CallsWalkedThrough(grantsPayNetwork)
+		if err != nil {
+			http.Error(w, "reading the send index cursor: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if ok && walked > v.IndexedHeight {
+			v.IndexedHeight = walked
 		}
 		if pay := a.rpcURLFor(grantsPayNetwork); pay != "" {
 			hctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

@@ -255,6 +255,39 @@ func TestGrantsStaleIndex(t *testing.T) {
 	}
 }
 
+// On a quiet chain the last send is far below the head while the sync is
+// current: the walked-through cursor carries the index to the head. A stale or
+// missing cursor still refuses.
+func TestGrantsWalkedThroughCursor(t *testing.T) {
+	lastSend := grantsFirstBatchHeight + 1 // far below grantsTestHead
+	for _, tc := range []struct {
+		name   string
+		cursor int // 0: none stored
+		want   int
+	}{
+		{"no cursor", 0, 409},
+		{"cursor stale", grantsTestHead - grantsMaxIndexLag - 1, 409},
+		{"cursor at the lag bound", grantsTestHead - grantsMaxIndexLag, 200},
+		{"cursor near head", grantsTestHead - 2, 200},
+		{"cursor below last send", lastSend - 1, 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, db := grantsTestAPI(t)
+			grantsTestPay(t, a, db, lastSend, grantsTestHead)
+			if tc.cursor > 0 {
+				if err := db.SetCallsWalkedThrough(grantsPayNetwork, tc.cursor); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := httptest.NewRecorder()
+			a.HandleGrants(rec, httptest.NewRequest("GET", GrantsPath+"?format=sh&from="+grantFrom, nil))
+			if rec.Code != tc.want {
+				t.Errorf("script status = %d, want %d: %s", rec.Code, tc.want, rec.Body)
+			}
+		})
+	}
+}
+
 // ?refresh=1 starts a measurement at most once per grantsRefreshMinInterval,
 // whoever asks; inside the window the page shows the snapshot with a note.
 func TestGrantsRefreshThrottle(t *testing.T) {

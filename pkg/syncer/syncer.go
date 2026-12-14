@@ -1142,6 +1142,17 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 		return fmt.Errorf("last synced call height: %w", err)
 	}
 
+	// The tip as of *before* the walk: anything the indexer holds at or below
+	// it is above lastHeight and reached by the walk, so a nil walk proves the
+	// index complete through it even when no row lands near it (a quiet chain).
+	// Read after the walk it could include blocks that arrived mid-walk and
+	// were never fetched. A failed read writes nothing: never claim more than
+	// was walked.
+	tip, tipErr := s.client.LatestBlockHeight(ctx)
+	if tipErr != nil {
+		log.Printf("[%s] calls walk: tip unreadable, walked-through cursor not advanced: %v", s.networkID, tipErr)
+	}
+
 	callCount, sendCount, storageCount, transferCount, coinCount := 0, 0, 0, 0, 0
 	sessionCount := 0
 	err = walkTransactions(ctx, lastHeight, s.client.GetTransactionsFromHeight, func(txs []indexer.Transaction) {
@@ -1198,6 +1209,11 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 		s.networkID, callCount, sendCount, storageCount, transferCount, coinCount, sessionCount)
 	if err != nil {
 		return fmt.Errorf("walk transactions: %w", err)
+	}
+	if tipErr == nil && tip > 0 {
+		if err := s.db.SetCallsWalkedThrough(s.networkID, tip); err != nil {
+			return fmt.Errorf("calls walked-through cursor: %w", err)
+		}
 	}
 	return nil
 }

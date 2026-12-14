@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1031,6 +1032,39 @@ func (d *DB) LastCallOrSendHeight(ctx context.Context, network string) (*int, er
 		return nil, fmt.Errorf("last call or send height: %w", err)
 	}
 	return &lastHeight, nil
+}
+
+// CallsWalkedThroughKey names the sync_state row holding the indexer tip the
+// last *successful* call/send walk started from: every call and send at or
+// below it has been seen, even when the newest stored row is far lower because
+// the chain was quiet. LastCallOrSendHeight cannot say that on its own.
+func CallsWalkedThroughKey(network string) string { return "calls_walked_through:" + network }
+
+// SetCallsWalkedThrough raises the walked-through cursor to height. It never
+// lowers it, in one statement, so two writers racing cannot move it back.
+func (d *DB) SetCallsWalkedThrough(network string, height int) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := d.db.Exec(`
+		INSERT INTO sync_state (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		WHERE CAST(sync_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)
+	`, CallsWalkedThroughKey(network), strconv.Itoa(height))
+	return err
+}
+
+// CallsWalkedThrough reads the cursor SetCallsWalkedThrough writes. ok is false
+// when no walk has completed since the network was last reset.
+func (d *DB) CallsWalkedThrough(network string) (int, bool, error) {
+	v, err := d.GetSyncState(CallsWalkedThroughKey(network))
+	if err != nil || v == "" {
+		return 0, false, err
+	}
+	h, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("calls walked-through cursor %q: %w", v, err)
+	}
+	return h, true, nil
 }
 
 // TxMemoRow is one transaction that carried a memo. Rows with an empty memo are
