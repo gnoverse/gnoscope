@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -372,6 +373,121 @@ func TestScriptStaleSequence(t *testing.T) {
 			}
 			if s, _ := os.ReadFile(filepath.Join(dir, "signed")); strings.Count(string(s), "\n") != tc.broadcasts {
 				t.Errorf("signed %q, want %d signatures", s, tc.broadcasts)
+			}
+		})
+	}
+}
+
+// A pending marker left next to a done marker for the same batch counts once,
+// as done: counted as pending too it widened the window by one, and a
+// sequence another list moved would be let through. Two runs at once refuse
+// on the lock, with flock and with the lock-dir fallback.
+func TestScriptStalePendingAndLock(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// toolbin holds what the script needs, without flock: the fallback path.
+	toolbin := t.TempDir()
+	for _, tool := range []string{"bash", "env", "ls", "grep", "awk", "head", "cat", "mkdir", "rm", "rmdir", "split", "basename", "tr"} {
+		p, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("no %s", tool)
+		}
+		must(t, os.Symlink(p, filepath.Join(toolbin, tool)))
+	}
+	_, hasFlock := exec.LookPath("flock")
+	for _, tc := range []struct {
+		name      string
+		noFlock   bool
+		setup     func(t *testing.T, dir, keyDir string) // between the first and second run
+		secondOK  bool
+		wantOut   string
+		wantBcast int
+	}{
+		{"stale pending next to done, sequence one past the window: refuses", false, func(t *testing.T, dir, keyDir string) {
+			d, _ := filepath.Glob(filepath.Join(keyDir, "*", "done-batch-00"))
+			if len(d) != 1 {
+				t.Fatalf("done marker after the first run: %v", d)
+			}
+			must(t, os.WriteFile(filepath.Join(filepath.Dir(d[0]), "pending-batch-00"), []byte("5\n"), 0o644))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("7\n"), 0o644)) // another list signed 6
+		}, false, "This script is stale, reload the page", 1},
+		{"stale pending next to done, sequence in the window: removed, nothing resent", false, func(t *testing.T, dir, keyDir string) {
+			d, _ := filepath.Glob(filepath.Join(keyDir, "*", "done-batch-00"))
+			must(t, os.WriteFile(filepath.Join(filepath.Dir(d[0]), "pending-batch-00"), []byte("5\n"), 0o644))
+		}, true, "Removing stale", 1},
+		{"flock held by another run: refuses", false, func(t *testing.T, dir, keyDir string) {
+			if hasFlock != nil {
+				t.Skip("no flock")
+			}
+			f, err := os.OpenFile(filepath.Join(keyDir, ".lock"), os.O_CREATE|os.O_WRONLY, 0o644)
+			must(t, err)
+			t.Cleanup(func() { f.Close() })
+			must(t, syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("5\n"), 0o644))
+			p, _ := filepath.Glob(filepath.Join(keyDir, "*", "done-*"))
+			for _, m := range p {
+				must(t, os.Remove(m))
+			}
+		}, false, "holds", 1},
+		{"no flock, lock dir left by another run: refuses, says how to clear it", true, func(t *testing.T, dir, keyDir string) {
+			must(t, os.Mkdir(filepath.Join(keyDir, ".lock.d"), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("5\n"), 0o644))
+			p, _ := filepath.Glob(filepath.Join(keyDir, "*", "done-*"))
+			for _, m := range p {
+				must(t, os.Remove(m))
+			}
+		}, false, "rmdir", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			must(t, os.MkdirAll(bin, 0o755))
+			must(t, os.WriteFile(filepath.Join(bin, "gnokey"), []byte(fakeGnokey), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "script.sh"), []byte(sh), 0o755))
+			must(t, os.WriteFile(filepath.Join(dir, "seq"), []byte("5\n"), 0o644))
+			path := bin + ":" + os.Getenv("PATH")
+			if tc.noFlock {
+				path = bin + ":" + toolbin
+			}
+			run := func() (string, error) {
+				must(t, os.WriteFile(filepath.Join(dir, "mode"), []byte("ok"), 0o644))
+				cmd := exec.Command(bash, filepath.Join(dir, "script.sh"))
+				cmd.Env = []string{"PATH=" + path, "HOME=" + dir, "KEY=grants", "FAKE_DIR=" + dir, "FAKE_FROM=" + from}
+				cmd.Stdin = strings.NewReader("yes\n")
+				out, err := cmd.CombinedOutput()
+				t.Logf("run:\n%s", out)
+				return string(out), err
+			}
+			if _, err := run(); err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			keyDir := filepath.Join(dir, ".gnome-tavern-grants", from)
+			if _, err := os.Stat(filepath.Join(keyDir, ".lock.d")); tc.noFlock && err == nil {
+				t.Fatal("lock dir left behind by a finished run")
+			}
+			tc.setup(t, dir, keyDir)
+			out, err := run()
+			if (err == nil) != tc.secondOK {
+				t.Fatalf("second run err = %v, want ok = %v", err, tc.secondOK)
+			}
+			if !strings.Contains(out, tc.wantOut) {
+				t.Errorf("second run output lacks %q", tc.wantOut)
+			}
+			b, _ := os.ReadFile(filepath.Join(dir, "broadcasts"))
+			if n := strings.Count(string(b), "x"); n != tc.wantBcast {
+				t.Errorf("broadcasts = %d, want %d", n, tc.wantBcast)
+			}
+			if tc.wantOut == "rmdir" {
+				if _, err := os.Stat(filepath.Join(keyDir, ".lock.d")); err != nil {
+					t.Error("a refused run removed the other run's lock dir")
+				}
 			}
 		})
 	}

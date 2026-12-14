@@ -70,6 +70,108 @@ func TestCallsWalkedThroughCursor(t *testing.T) {
 	}
 }
 
+// The floor is in sync_state as soon as the write failed, not only once the
+// walk ended: a walk killed after the failure (here a panic from the hook, as
+// a dying process) must still leave it, or the next walk resumes from the
+// highest stored row, runs clean and never re-reads the dropped send.
+func TestCallsRewalkFloorSurvivesAbortedWalk(t *testing.T) {
+	const when = "2026-12-11T10:00:00Z"
+	for _, tc := range []struct {
+		name   string
+		table  string
+		failAt int
+	}{
+		{"send write fails, walk killed", "bank_sends", 100},
+		{"memo write fails, walk killed", "tx_memos", 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sy, fake, db := newTestSyncer(t, "gnoland1")
+			// failAt fails, 200 is stored above it, 300 fails too and the
+			// process dies there: the resume height is then 200, past failAt.
+			for _, h := range []int{100, 200, 300} {
+				send := indexer.Send(h, when, "g1from", "g1to", "1ugnot")
+				send.Memo = "Gnome Tavern gas grant"
+				fake.Add(send)
+			}
+			fake.SetLatestHeight(400)
+			trigger := `CREATE TRIGGER fail_once BEFORE INSERT ON ` + tc.table +
+				` WHEN NEW.block_height IN (` + strconv.Itoa(tc.failAt) + `, 300) BEGIN SELECT RAISE(ABORT, 'disk full'); END`
+			if _, err := db.SQL().Exec(trigger); err != nil {
+				t.Fatal(err)
+			}
+			type killed struct{}
+			nFail := 0
+			afterWriteFailureHook = func() {
+				if nFail++; nFail == 2 {
+					panic(killed{})
+				}
+			}
+			t.Cleanup(func() { afterWriteFailureHook = nil })
+			func() {
+				defer func() {
+					if r := recover(); r == nil {
+						t.Fatal("walk was not killed: no write failed")
+					} else if _, ok := r.(killed); !ok {
+						panic(r)
+					}
+				}()
+				_ = sy.syncCalls(context.Background())
+			}()
+			afterWriteFailureHook = nil
+			floor, ok, err := db.CallsRewalkFloor("gnoland1")
+			if err != nil || !ok || floor != tc.failAt-1 {
+				t.Fatalf("floor after the killed walk = %d, %v, %v; want %d", floor, ok, err, tc.failAt-1)
+			}
+			if _, walked, _ := db.CallsWalkedThrough("gnoland1"); walked {
+				t.Fatal("walked-through cursor set by a killed walk")
+			}
+			// Next run: failure gone. It must start at the floor and re-read
+			// the dropped row, not resume above it.
+			if _, err := db.SQL().Exec(`DROP TRIGGER fail_once`); err != nil {
+				t.Fatal(err)
+			}
+			if err := sy.syncCalls(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM `+tc.table+` WHERE block_height = ?`, tc.failAt).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 1 {
+				t.Errorf("%s rows at %d after the next walk = %d, want 1", tc.table, tc.failAt, n)
+			}
+			if _, ok, _ := db.CallsRewalkFloor("gnoland1"); ok {
+				t.Error("floor still set after a clean walk passed it")
+			}
+		})
+	}
+}
+
+// A failed write whose floor cannot be persisted keeps the walked-through
+// cursor where it was: nothing vouches for the dropped send.
+func TestCallsRewalkFloorPersistFails(t *testing.T) {
+	const when = "2026-12-11T10:00:00Z"
+	sy, fake, db := newTestSyncer(t, "gnoland1")
+	send := indexer.Send(100, when, "g1from", "g1to", "1ugnot")
+	send.Memo = "Gnome Tavern gas grant"
+	fake.Add(send)
+	fake.SetLatestHeight(300)
+	for _, q := range []string{
+		`CREATE TRIGGER fail_send BEFORE INSERT ON bank_sends BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+		`CREATE TRIGGER fail_floor_ins BEFORE INSERT ON sync_state WHEN NEW.key LIKE 'calls_rewalk_floor:%' BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+	} {
+		if _, err := db.SQL().Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sy.syncCalls(context.Background()); err == nil {
+		t.Fatal("syncCalls = nil, want the floor write error")
+	}
+	if _, walked, _ := db.CallsWalkedThrough("gnoland1"); walked {
+		t.Fatal("walked-through cursor advanced although the floor was not stored")
+	}
+}
+
 // A send or memo write that fails below a later row that succeeded leaves a
 // re-walk floor: the next walk starts below the failed height instead of the
 // highest stored row, and the floor goes only once a clean walk passed it.

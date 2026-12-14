@@ -15,6 +15,11 @@ import (
 	"github.com/gnoverse/gnoscope/pkg/store"
 )
 
+// afterWriteFailureHook, when a test sets it, runs right after the calls walk
+// recorded a send or memo write failure. Tests stop the walk there, as a
+// process killed mid-walk would. Always nil in production.
+var afterWriteFailureHook func()
+
 type Syncer struct {
 	client      *indexer.Client
 	db          *store.DB
@@ -1175,12 +1180,27 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 	// would vouch for heights whose sends are missing, and /grants would read
 	// what they paid as never received.
 	// failedAt is the lowest height among them: the next walk restarts below it.
+	// The floor is persisted at each failure, not after the walk: a process
+	// that dies later in this walk must still leave it in sync_state, or the
+	// next walk resumes from the highest stored row above the failed one, runs
+	// clean, advances the walked-through cursor and never re-reads the send.
+	// LowerCallsRewalkFloor only lowers, so repeated calls are safe. When that
+	// write itself fails, writeErrs > 0 already keeps the cursor where it is,
+	// and the floor is tried once more after the walk.
 	writeErrs, failedAt := 0, 0
+	var floorErr error
 	failed := func(h int) {
 		if writeErrs == 0 || h < failedAt {
 			failedAt = h
 		}
 		writeErrs++
+		if ferr := s.db.LowerCallsRewalkFloor(s.networkID, h-1); ferr != nil {
+			log.Printf("[%s] calls re-walk floor at %d not stored: %v", s.networkID, h-1, ferr)
+			floorErr = ferr
+		}
+		if afterWriteFailureHook != nil {
+			afterWriteFailureHook()
+		}
 	}
 	err = walkTransactions(ctx, lastHeight, s.client.GetTransactionsFromHeight, func(txs []indexer.Transaction) {
 		times := s.fetchBlockTimes(ctx, txs)
@@ -1237,9 +1257,10 @@ func (s *Syncer) syncCalls(ctx context.Context) error {
 	})
 	log.Printf("[%s] synced %d calls, %d sends, %d storage events, %d token transfers, %d coin transfers, %d session grants",
 		s.networkID, callCount, sendCount, storageCount, transferCount, coinCount, sessionCount)
-	// Recorded even when the walk then broke: the rows stored above the
-	// failed one already lift the resume height past it.
-	if writeErrs > 0 {
+	// Already stored by failed(); retried here only when that write failed,
+	// even when the walk then broke: the rows stored above the failed one
+	// already lift the resume height past it.
+	if floorErr != nil {
 		if ferr := s.db.LowerCallsRewalkFloor(s.networkID, failedAt-1); ferr != nil {
 			return fmt.Errorf("calls re-walk floor: %w", ferr)
 		}

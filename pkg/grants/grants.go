@@ -257,6 +257,21 @@ BATCH=@BATCH@
 NEED_UGNOT=@NEED@
 STATE="${HOME}/.gnome-tavern-grants/${FROM}/@LISTID@"
 mkdir -p "$STATE"
+# One run at a time per key, for the whole run: two runs (this list twice, or
+# two lists of $FROM) would read the same sequence and markers, and each sign
+# and pay. flock where it exists (Linux); else a lock dir, which a killed run
+# leaves behind.
+LOCK="${HOME}/.gnome-tavern-grants/${FROM}/.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK"
+  flock -n 9 || { echo "Another run for $FROM holds $LOCK. Wait for it to finish; nothing sent." >&2; exit 1; }
+else
+  if ! mkdir "$LOCK.d" 2>/dev/null; then
+    echo "Another run for $FROM is in progress: $LOCK.d exists. If no other run is going (a run was killed), it is stale: remove it with  rmdir '$LOCK.d'  and run again. Nothing sent." >&2
+    exit 1
+  fi
+  trap 'rmdir "$LOCK.d" 2>/dev/null || true' EXIT
+fi
 cat > "$STATE/list.txt" <<'LIST'
 @LIST@LIST
 
@@ -275,6 +290,14 @@ echo "Account number $num, sequence $seq."
 # this list's amounts and may be paid again: refuse before signing anything.
 # A run of this script moves the sequence by one per batch it signed, so with
 # markers here it is SEQ0 plus the done batches, plus at most the pending one.
+# A pending marker next to a done one for the same batch (a run killed between
+# writing done and removing pending) is stale: that batch is counted once, as
+# done. Counted as pending too, it would widen the window by one and let a
+# sequence moved by another list through.
+for p in "$STATE"/pending-*; do
+  [ -e "$p" ] || continue
+  if [ -e "$STATE/done-${p##*/pending-}" ]; then echo "Removing stale $p: ${p##*/pending-} is done."; rm -f "$p"; fi
+done
 SEQ0=@SEQ@
 ndone="$(ls "$STATE" | grep -c '^done-' || true)"
 npend="$(ls "$STATE" | grep -c '^pending-' || true)"
