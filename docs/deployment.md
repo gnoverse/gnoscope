@@ -625,6 +625,34 @@ sync is working. Large counts on every pass mean it is re-syncing everything, wh
 is the signature of a build predating incremental sync.
 
 
+## Gas grants page
+
+`/grants` (hidden, operator only) can load the screening sheet itself instead
+of waiting for a CSV upload. Three environment variables, read once at start;
+there are no flags, so the sheet URL never appears in `ps` or an `ExecStart`.
+Each is optional, and with none set the page behaves as it always has.
+
+| Variable | Meaning |
+|---|---|
+| `GNOSCOPE_GRANTS_SHEET_URL` | the review sheet, a `https://docs.google.com/spreadsheets/d/<id>/…` URL, edit (`…/edit#gid=N`) or export (`…/export?format=csv&gid=N`) form; `gid` defaults to 0. The page fetches `…/export?format=csv&gid=N` server side: https and docs.google.com only (redirects too), 20 s timeout, 8 MB cap, `text/csv` only. Cached 5 minutes, one fetch in flight; a failed refresh keeps the last good copy and the page says so. "Reload sheet" forces a refetch at most once per 30 s. With no list posted, the fetched sheet is the list; an upload or paste still overrides it. No copy at all: no script and no CSV, never a fallback to every creator. Any other value is logged as ignored (never the URL) |
+| `GNOSCOPE_GRANTS_FROM` | the default sending gnokey address, pre-filled when the request names no `from`. Not a valid g1 address: ignored |
+| `GNOSCOPE_GRANTS_MODE` | the default mode, `new` or `topup`, used when the request names no `mode`. Unset: `topup`, as before. Anything else: ignored |
+
+The sheet is "anyone with the link can view": its URL is the secret. It lives
+in a systemd drop-in, never in this repository, never on the page, never in a
+log line. A download of a sheet-loaded list is a GET carrying
+`list=sha:<sha256>`, the hash of the list the page was rendered from (the same
+hash the script pins); if the cached sheet changed since, the download is
+refused with 409 and the page must be reloaded and reviewed again.
+
+```ini
+# /etc/systemd/system/gnoscope.service.d/grants.conf, mode 0600
+[Service]
+Environment=GNOSCOPE_GRANTS_SHEET_URL=https://docs.google.com/spreadsheets/d/<sheet-id>/edit#gid=0
+Environment=GNOSCOPE_GRANTS_FROM=<g1 sending address>
+Environment=GNOSCOPE_GRANTS_MODE=topup
+```
+
 ## Realm screenshots
 
 Off unless `-gnoshot` names a capture service. With one, `/api/shot` turns a

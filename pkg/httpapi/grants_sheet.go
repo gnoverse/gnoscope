@@ -73,8 +73,11 @@ func grantsSheetExportURL(raw string) (string, error) {
 	}
 	gid := u.Query().Get("gid")
 	if gid == "" {
-		if f, err := url.ParseQuery(u.Fragment); err == nil {
-			gid = f.Get("gid")
+		for _, kv := range strings.Split(u.Fragment, "&") {
+			if v, ok := strings.CutPrefix(kv, "gid="); ok {
+				gid = v
+				break
+			}
 		}
 	}
 	if gid == "" {
