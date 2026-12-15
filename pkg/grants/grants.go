@@ -35,6 +35,8 @@ const Memo = "Gnome Tavern gas grant"
 // AddrRe matches a gno address.
 var AddrRe = regexp.MustCompile(`^g1[02-9ac-hj-np-z]{38}$`)
 
+var hexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // versionRe finds a trailing version: a whole `/vN` segment, or a `vN`,
 // `_vN` or `-vN` suffix on the last segment.
 var versionRe = regexp.MustCompile(`^(.*?)(/|[_-]?)v(\d+)$`)
@@ -144,6 +146,20 @@ type Plan struct {
 	// unless the chain still says so: anything From signed since is unknown
 	// to this list, and may be a batch of it that landed late.
 	Sequence int64
+	// Mode is ModeNew or ModeTopup, ListHash the sha256 of the eligibility
+	// list ("" without one). Both are pinned in the script and in its state
+	// directory key, so a script of one mode or list is never resumed as, or
+	// mistaken for, another.
+	Mode     string
+	ListHash string
+}
+
+// listPin is ListHash as the script states it.
+func (p Plan) listPin() string {
+	if p.ListHash == "" {
+		return "none"
+	}
+	return p.ListHash
 }
 
 // Totals returns grants in GNOT, the batch sizes and fees in ugnot.
@@ -174,6 +190,8 @@ func (p Plan) FundGnot() int64 {
 func (p Plan) ListID() string {
 	h := sha256.New()
 	fmt.Fprintf(h, "sequence %d\n", p.Sequence)
+	fmt.Fprintf(h, "mode %s\n", p.Mode)
+	fmt.Fprintf(h, "list %s\n", p.listPin())
 	for _, x := range p.Payments {
 		fmt.Fprintf(h, "%s %d\n", x.Addr, x.Gnot)
 	}
@@ -191,6 +209,12 @@ func Script(p Plan) (string, error) {
 	}
 	if len(p.Payments) == 0 {
 		return "", fmt.Errorf("nothing to pay")
+	}
+	if !ValidMode(p.Mode) {
+		return "", fmt.Errorf("mode %q is neither %q nor %q", p.Mode, ModeNew, ModeTopup)
+	}
+	if p.ListHash != "" && !hexRe.MatchString(p.ListHash) {
+		return "", fmt.Errorf("list hash %q is not a sha256", p.ListHash)
 	}
 	if p.Sequence < 0 {
 		return "", fmt.Errorf("sequence %d of %s is not a sequence", p.Sequence, p.From)
@@ -229,10 +253,18 @@ func Script(p Plan) (string, error) {
 		"@FUND@", strconv.FormatInt(p.FundGnot(), 10),
 		"@LISTID@", p.ListID(),
 		"@SEQ@", strconv.FormatInt(p.Sequence, 10),
+		"@MODE@", p.Mode,
+		"@MODEDOC@", modeDoc[p.Mode],
+		"@LISTSHA@", p.listPin(),
 		"@MEMO@", Memo,
 		"@LIST@", list.String(),
 	)
 	return r.Replace(scriptTemplate), nil
+}
+
+var modeDoc = map[string]string{
+	ModeNew:   "new: first grants only, to eligible addresses that received nothing yet",
+	ModeTopup: "topup: what each address is still owed, due minus received",
 }
 
 // scriptTemplate is the first batch's script (ref test2.sh, rendered from
@@ -242,20 +274,26 @@ func Script(p Plan) (string, error) {
 // after a broadcast that timed out but landed marks it done from the chain's
 // sequence instead of paying it again.
 const scriptTemplate = `#!/usr/bin/env bash
-# Gnome Tavern gas grants, next batch: what each address is still owed.
+# Gnome Tavern gas grants, next batch.
+# Mode @MODEDOC@.
+# Eligibility list sha256: @LISTSHA@
 # @N@ payments, @TOTAL@ GNOT, @TXS@ transactions, from @FROM@ on @CHAIN@,
 # funded from @FUNDER@: send @FUND@ GNOT to @FROM@ first.
 # A grant is the smallest multiple of 50 GNOT above the summed measured deploy cost of the
-# address's working realms, 50 minimum; this pays the difference with what was already
-# received, in steps of 50.
+# address's working realms, 50 minimum. Mode topup pays the difference with what was
+# already received, in steps of 50; mode new pays the whole grant, only to addresses
+# that received nothing.
 set -euo pipefail
+MODE="@MODE@"
+LIST_SHA256="@LISTSHA@"
+echo "Mode $MODE, eligibility list $LIST_SHA256: @N@ payments, @TOTAL@ GNOT."
 KEY="${KEY:?set KEY to the gnokey key name}"
 FROM="@FROM@"
 REMOTE="@REMOTE@"
 CHAIN="@CHAIN@"
 BATCH=@BATCH@
 NEED_UGNOT=@NEED@
-STATE="${HOME}/.gnome-tavern-grants/${FROM}/@LISTID@"
+STATE="${HOME}/.gnome-tavern-grants/${FROM}/${MODE}-@LISTID@"
 mkdir -p "$STATE"
 # One run at a time per key, for the whole run: two runs (this list twice, or
 # two lists of $FROM) would read the same sequence and markers, and each sign

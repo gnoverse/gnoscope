@@ -1,0 +1,12 @@
+"Totals: 8 builds, 6 passed, 1 did not pass, 1 in review",,,,,,,,,,,,,,,,,,,
+#,Build,DoraHacks page,Submitted (UTC),Build last updated (UTC),Updated after submission,Testnet deployment link,Realm or package path,GitHub,Demo video,Website or app,Reviewed by,Review date,Status,Technical quality (40%),User appeal (20%),Creativity (20%),Docs and demo (20%),Weighted score (out of 10),Judge comments
+,How to judge,Link to the BUIDL,,,Yes if updated after the deadline,Onyx link,gno.land/r/...,Repo,Video,App,Your name,YYYY-MM-DD,"Not started, In review, Passed to next round or Did not pass",0-10,0-10,0-10,0-10,formula,Free text
+1,Tavern Dice,https://dorahacks.io/buidl/101,2026-12-14 10:00,2026-12-14 10:00,No,https://onyx.testnets.gno.land/r/dice/game:play,"gno.land/r/dice/game
+gno.land/p/dice/rng, gno.land/r/dice/game",https://github.com/x/dice,https://youtu.be/x,,ana,2026-12-15,Passed to next round,8,7,7,6,7.4,Fun
+2,Namespaced Quest,https://dorahacks.io/buidl/102,2026-12-14 11:00,2026-12-14 11:00,No,,gno.land/r/g1vtq652dk2tdznznxdn0m9jsmuruq0wlvtqfhz8/quest,https://github.com/x/quest,,,ana,2026-12-15,Passed to next round,7,7,7,7,7.0,
+3,Prose Board,https://dorahacks.io/buidl/103,2026-12-14 12:00,2026-12-15 09:00,Yes,,"Our realm lives at latest.testnets.gno.land/r/prose/board, and the code is in the repo.",https://github.com/x/board,,https://gnoweb.onyx.example.com/r/prose/board/render.gno,bo,2026-12-15,Passed to next round,6,6,6,6,6.0,ok
+4,Address Only,https://dorahacks.io/buidl/104,2026-12-14 13:00,2026-12-14 13:00,No,deployed from g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3 (see repo),,https://github.com/x/addr,,,bo,2026-12-15,Passed to next round,6,6,6,6,6.0,
+5,Ghost Realm,https://dorahacks.io/buidl/105,2026-12-14 14:00,2026-12-14 14:00,No,,gno.land/r/ghost/nothing,,,,bo,2026-12-15,Passed to next round,6,6,6,6,6.0,
+6,Rejected Build,https://dorahacks.io/buidl/106,2026-12-14 15:00,2026-12-14 15:00,No,,gno.land/r/bad/thing,,,,bo,2026-12-15,Did not pass,2,2,2,2,2.0,broken
+7,Work In Progress,https://dorahacks.io/buidl/107,2026-12-14 16:00,2026-12-14 16:00,No,,gno.land/r/wip/thing,,,,,,In review,,,,,,
+8,No Path,https://dorahacks.io/buidl/108,2026-12-14 17:00,2026-12-14 17:00,No,see the demo video,,,https://youtu.be/y,,bo,2026-12-15,Passed to next round,6,6,6,6,6.0,
