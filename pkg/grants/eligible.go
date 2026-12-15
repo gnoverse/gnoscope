@@ -183,6 +183,9 @@ func ParseList(data []byte) (*List, error) {
 		l.CSV = true
 		return l, l.fromSheet(recs, hdr)
 	}
+	if err := plainLooksLikeSheet(string(norm)); err != nil {
+		return nil, err
+	}
 	lines := strings.Split(string(norm), "\n")
 	if len(lines) > MaxListRows {
 		return nil, fmt.Errorf("the list has %d lines, at most %d allowed", len(lines), MaxListRows)
@@ -199,9 +202,39 @@ func ParseList(data []byte) (*List, error) {
 	return l, nil
 }
 
-// readSheet reads the CSV and finds its header row. ok false: not the sheet.
+// sheetHeaderWindow is how many records may come before the header row.
+const sheetHeaderWindow = 50
+
+// plainLooksLikeSheet refuses plain lines that are really the screening sheet
+// whose header was not found: read as plain lines, every row would be paid,
+// whatever its Status. A tab, a screening status or a Build plus Status pair
+// means a sheet, never a hand-written list.
+func plainLooksLikeSheet(text string) error {
+	const hint = "use File, Download, CSV from the screening sheet and upload that file"
+	if strings.Contains(text, "\t") {
+		return fmt.Errorf("the list holds tabs but no Build and Status header row was found: %s", hint)
+	}
+	lower := strings.ToLower(text)
+	for _, st := range []string{StatusPassed, "Did not pass", "In review", "Not started"} {
+		if strings.Contains(lower, strings.ToLower(st)) {
+			return fmt.Errorf("the list names the screening status %q but no Build and Status header row was found: %s", st, hint)
+		}
+	}
+	return nil
+}
+
+// readSheet reads the sheet, comma separated (the CSV export) or tab separated
+// (a paste from the sheet), and finds its header row. ok false: not the sheet.
 func readSheet(data []byte) (recs [][]string, hdr int, ok bool) {
+	if recs, hdr, ok = readSheetSep(data, ','); ok {
+		return recs, hdr, ok
+	}
+	return readSheetSep(data, '\t')
+}
+
+func readSheetSep(data []byte, sep rune) (recs [][]string, hdr int, ok bool) {
 	r := csv.NewReader(bytes.NewReader(data))
+	r.Comma = sep
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 	hdr = -1
@@ -214,10 +247,10 @@ func readSheet(data []byte) (recs [][]string, hdr int, ok bool) {
 			return nil, 0, false
 		}
 		recs = append(recs, rec)
-		if hdr < 0 && len(recs) <= 10 && hasCols(rec, colBuild, colStatus) {
+		if hdr < 0 && len(recs) <= sheetHeaderWindow && hasCols(rec, colBuild, colStatus) {
 			hdr = len(recs) - 1
 		}
-		if hdr < 0 && len(recs) > 10 {
+		if hdr < 0 && len(recs) > sheetHeaderWindow {
 			return nil, 0, false
 		}
 		if len(recs) > MaxListRows+10 {
