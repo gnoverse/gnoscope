@@ -46,6 +46,12 @@ type API struct {
 	// a build problem rather than a runtime one.
 	registry *registry.Registry
 
+	// /grants server config, set once by SetGrants before serving. Nil and
+	// empty: the page loads no sheet and pre-fills nothing.
+	grantsSheet *grantsSheet
+	grantsFrom  string
+	grantsMode  string
+
 	// responseCache and warmer are the two pieces of the serving stack that
 	// decide whether a reader waits, reported by /api/cache/stats. Both are
 	// built after this struct (the cache wraps it, the warmer drives the cache)

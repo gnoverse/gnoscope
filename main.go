@@ -654,6 +654,14 @@ func run() error {
 		GoVersion: runtime.Version(),
 		StartedAt: startedAt,
 	})
+	// /grants: environment only, no flags, so the review sheet URL (a secret:
+	// the sheet is readable by anyone holding it) never shows in ps or in a
+	// unit's ExecStart. See docs/deployment.md#gas-grants-page.
+	api.SetGrants(httpapi.GrantsConfig{
+		SheetURL: os.Getenv("GNOSCOPE_GRANTS_SHEET_URL"),
+		From:     os.Getenv("GNOSCOPE_GRANTS_FROM"),
+		Mode:     os.Getenv("GNOSCOPE_GRANTS_MODE"),
+	})
 	api.SetShotUpstream(*gnoshotURL)
 	if api.ShotsEnabled() {
 		log.Printf("screenshots: /api/shot proxies %s", *gnoshotURL)
