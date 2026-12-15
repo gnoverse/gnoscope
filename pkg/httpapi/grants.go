@@ -1304,6 +1304,7 @@ details.adv{margin-top:16px} details.adv > summary{color:var(--fg2)}
 .wrap{overflow:auto;max-height:70vh;margin-top:10px;border:1px solid var(--border);border-radius:6px}
 .wrap.short{max-height:420px}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.wrap table{min-width:720px}
 th{position:sticky;top:0;z-index:1;background:var(--bg3);text-align:left;font-size:11px;font-weight:600;color:var(--fg2);text-transform:uppercase;letter-spacing:.05em;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
 th a{color:inherit}
 td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:top}
