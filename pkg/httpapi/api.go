@@ -906,6 +906,10 @@ func fetchBalanceErr(ctx context.Context, addr, rpcURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A 429 with a JSON body would otherwise decode to an empty Data, "0".
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", newRPCStatusError(resp, body)
+	}
 	var result struct {
 		Result struct {
 			Response struct {
@@ -1062,6 +1066,10 @@ func (a *API) RegisterRoutes(serveMux *http.ServeMux) {
 	// is that adding a route cannot forget to document itself.
 	a.routes = nil
 	mux := routeRecorder{mux: serveMux, routes: &a.routes}
+
+	// Hidden operator page, registered on the bare mux so it stays out of
+	// /api/endpoints as well as the rail. See grants.go.
+	serveMux.HandleFunc("GET "+GrantsPath, a.HandleGrants)
 
 	mux.HandleFunc("GET /api/endpoints", a.HandleEndpoints)
 	mux.HandleFunc("GET /api/version", a.HandleVersion)

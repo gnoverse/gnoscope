@@ -140,7 +140,10 @@ func (d *DB) DeleteNetworkData(network string) (int64, error) {
 	// if forgotten: a done flag marks an emptied table as fully backfilled, and
 	// a cursor left above the new chain's tip means the walk that would refill
 	// it never starts.
-	for _, key := range []string{CoinBackfillDoneKey(network), CoinBackfillCursorKey(network)} {
+	// The calls walked-through cursor too: left above the new chain's tip it
+	// would vouch for blocks nobody has walked, and it is never lowered. The
+	// re-walk floor belongs to the old chain's heights as well.
+	for _, key := range []string{CoinBackfillDoneKey(network), CoinBackfillCursorKey(network), CallsWalkedThroughKey(network), CallsRewalkFloorKey(network)} {
 		if _, err := tx.Exec(`DELETE FROM sync_state WHERE key = ?`, key); err != nil {
 			return 0, fmt.Errorf("clear coin backfill state: %w", err)
 		}

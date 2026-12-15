@@ -79,6 +79,7 @@ type Fake struct {
 	GQLError      string // a GraphQL error to return instead of data
 	CapAt         int    // >0: truncate to this many rows and report the element cap
 	BlocksFailing bool   // fail only getBlocks, leaving other queries healthy
+	TipFailing    bool   // answer latestBlockHeight with a GraphQL error, nothing else
 	Delay         time.Duration
 
 	// emptyBlocksOnce makes the next getBlocks answer with no rows regardless of
@@ -121,7 +122,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.queries = append(f.queries, req.Query)
 	Status, gqlErr, CapAt, Delay := f.Status, f.GQLError, f.CapAt, f.Delay
-	BlocksFailing := f.BlocksFailing
+	BlocksFailing, TipFailing := f.BlocksFailing, f.TipFailing
 	statusBody, statusHeader := f.StatusBody, f.StatusHeader
 	f.mu.Unlock()
 
@@ -130,6 +131,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if BlocksFailing && strings.Contains(req.Query, "getBlocks") {
 		http.Error(w, "indexer unavailable", http.StatusInternalServerError)
+		return
+	}
+	if TipFailing && strings.Contains(req.Query, "latestBlockHeight") {
+		writeGQL(w, map[string]any{"errors": []map[string]string{{"message": "tip unavailable"}}})
 		return
 	}
 	if Status != 0 && Status != http.StatusOK {

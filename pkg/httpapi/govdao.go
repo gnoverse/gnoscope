@@ -86,6 +86,12 @@ func fetchABCIQuery(ctx context.Context, rpcURL, queryPath, data string) (string
 	if err != nil {
 		return "", err
 	}
+	// A rate limiter or proxy in front of the node can answer 429 or 5xx with
+	// a JSON body that decodes into an empty result: without this check that
+	// reads as an empty, successful answer.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return "", newRPCStatusError(resp, body)
+	}
 	var result struct {
 		Error  *struct{ Message string } `json:"error"`
 		Result struct {
@@ -105,7 +111,7 @@ func fetchABCIQuery(ctx context.Context, rpcURL, queryPath, data string) (string
 		return "", fmt.Errorf("rpc error: %s", result.Error.Message)
 	}
 	if result.Result.Response.ResponseBase.Error != nil {
-		return "", fmt.Errorf("abci error: %v (%s)", result.Result.Response.ResponseBase.Error, result.Result.Response.Log)
+		return "", &abciError{Err: result.Result.Response.ResponseBase.Error, Log: result.Result.Response.Log}
 	}
 	respData := result.Result.Response.ResponseBase.Data
 	if respData == "" {

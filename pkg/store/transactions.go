@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1031,6 +1032,91 @@ func (d *DB) LastCallOrSendHeight(ctx context.Context, network string) (*int, er
 		return nil, fmt.Errorf("last call or send height: %w", err)
 	}
 	return &lastHeight, nil
+}
+
+// CallsWalkedThroughKey names the sync_state row holding the indexer tip the
+// last *successful* call/send walk started from: every call and send at or
+// below it has been seen, even when the newest stored row is far lower because
+// the chain was quiet. LastCallOrSendHeight cannot say that on its own.
+func CallsWalkedThroughKey(network string) string { return "calls_walked_through:" + network }
+
+// SetCallsWalkedThrough raises the walked-through cursor to height. It never
+// lowers it, in one statement, so two writers racing cannot move it back.
+func (d *DB) SetCallsWalkedThrough(network string, height int) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := d.db.Exec(`
+		INSERT INTO sync_state (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		WHERE CAST(sync_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)
+	`, CallsWalkedThroughKey(network), strconv.Itoa(height))
+	return err
+}
+
+// CallsWalkedThrough reads the cursor SetCallsWalkedThrough writes. ok is false
+// when no walk has completed since the network was last reset.
+func (d *DB) CallsWalkedThrough(network string) (int, bool, error) {
+	v, err := d.GetSyncState(CallsWalkedThroughKey(network))
+	if err != nil || v == "" {
+		return 0, false, err
+	}
+	h, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("calls walked-through cursor %q: %w", v, err)
+	}
+	return h, true, nil
+}
+
+// CallsRewalkFloorKey names the sync_state row holding the height the next
+// call/send walk must start from at most, because a send or memo above it was
+// seen and could not be stored. The walk otherwise resumes from the highest
+// stored row, which a later successful write can lift past the failed one, and
+// the failed row would never be fetched again.
+func CallsRewalkFloorKey(network string) string { return "calls_rewalk_floor:" + network }
+
+// LowerCallsRewalkFloor sets the re-walk floor to height, or keeps an existing
+// lower one. Never raised: a floor is only removed by ClearCallsRewalkFloor.
+func (d *DB) LowerCallsRewalkFloor(network string, height int) error {
+	if height < 0 {
+		height = 0
+	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := d.db.Exec(`
+		INSERT INTO sync_state (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		WHERE CAST(sync_state.value AS INTEGER) > CAST(excluded.value AS INTEGER)
+	`, CallsRewalkFloorKey(network), strconv.Itoa(height))
+	return err
+}
+
+// CallsRewalkFloor reads the floor LowerCallsRewalkFloor writes. ok is false
+// when there is none: no walk has left a failed write behind.
+func (d *DB) CallsRewalkFloor(network string) (int, bool, error) {
+	v, err := d.GetSyncState(CallsRewalkFloorKey(network))
+	if err != nil || v == "" {
+		return 0, false, err
+	}
+	h, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("calls re-walk floor %q: %w", v, err)
+	}
+	return h, true, nil
+}
+
+// ClearCallsRewalkFloor removes the floor once a walk with no write error
+// started at from (nil: from the start of the chain) and so passed it. A floor
+// below from, lowered by another walk meanwhile, is kept.
+func (d *DB) ClearCallsRewalkFloor(network string, from *int) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	if from == nil {
+		_, err := d.db.Exec(`DELETE FROM sync_state WHERE key = ?`, CallsRewalkFloorKey(network))
+		return err
+	}
+	_, err := d.db.Exec(`DELETE FROM sync_state WHERE key = ? AND CAST(value AS INTEGER) >= ?`,
+		CallsRewalkFloorKey(network), *from)
+	return err
 }
 
 // TxMemoRow is one transaction that carried a memo. Rows with an empty memo are

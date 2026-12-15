@@ -495,6 +495,11 @@ func cacheable(r *http.Request) bool {
 	switch r.URL.Path {
 	case "/api/live", "/api/version":
 		return false
+	case GrantsPath:
+		// Shows a background measurement's progress and refreshes itself
+		// until it is done; a cached copy would show "measuring" for as long
+		// as it lived.
+		return false
 	case "/api/cache/stats":
 		// It reports the cache's own live counters. Cached, it would report
 		// the state the cache was in thirty seconds ago, which is the one
