@@ -117,6 +117,8 @@ func TestScriptGolden(t *testing.T) {
 			{"g17dvvky49vjqj6a4cjhwcvzctteqjm9stee000h", 100},
 		},
 		Sequence: 7,
+		Mode:     ModeNew,
+		ListHash: "5f0c6b3a1e7d2c9b8a4f6e0d1c2b3a4958677685a4b3c2d1e0f9e8d7c6b5a493",
 	}
 	got, err := Script(p)
 	if err != nil {
@@ -149,9 +151,12 @@ func TestScriptRefuses(t *testing.T) {
 		{"bad from", Plan{From: "g1x; rm -rf /", Payments: ok}},
 		{"bad funder", Plan{From: ok[0].Addr, Funder: "$(id)", Payments: ok}},
 		{"empty", Plan{From: ok[0].Addr}},
-		{"bad payee", Plan{From: ok[0].Addr, Payments: []Payment{{"g1'", 50}}}},
-		{"zero", Plan{From: ok[0].Addr, Payments: []Payment{{ok[0].Addr, 0}}}},
-		{"negative sequence", Plan{From: ok[0].Addr, Payments: ok, Sequence: -1}},
+		{"bad payee", Plan{From: ok[0].Addr, Payments: []Payment{{"g1'", 50}}, Mode: ModeNew}},
+		{"zero", Plan{From: ok[0].Addr, Payments: []Payment{{ok[0].Addr, 0}}, Mode: ModeNew}},
+		{"negative sequence", Plan{From: ok[0].Addr, Payments: ok, Sequence: -1, Mode: ModeNew}},
+		{"no mode", Plan{From: ok[0].Addr, Payments: ok}},
+		{"bad mode", Plan{From: ok[0].Addr, Payments: ok, Mode: "all"}},
+		{"bad list hash", Plan{From: ok[0].Addr, Payments: ok, Mode: ModeNew, ListHash: "x; rm -rf /"}},
 	} {
 		if _, err := Script(tc.p); err == nil {
 			t.Errorf("%s: Script accepted %+v", tc.name, tc.p)
@@ -224,7 +229,7 @@ func TestScriptPendingRerun(t *testing.T) {
 		t.Skip("no bash")
 	}
 	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
-	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5, Mode: ModeTopup})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +313,7 @@ func TestScriptStaleSequence(t *testing.T) {
 		t.Skip("no bash")
 	}
 	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
-	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5, Mode: ModeTopup})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +393,7 @@ func TestScriptStalePendingAndLock(t *testing.T) {
 		t.Skip("no bash")
 	}
 	from := "g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
-	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5})
+	sh, err := Script(Plan{From: from, Payments: []Payment{{"g15crxnxd79syggtha6ymfhy8m8a4ytqel58cwkg", 50}}, Sequence: 5, Mode: ModeTopup})
 	if err != nil {
 		t.Fatal(err)
 	}

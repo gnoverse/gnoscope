@@ -137,6 +137,7 @@ type API struct {
 func (a *API) SetClearance(cfg discover.ClearanceConfig) { a.clearance = cfg }
 
 func NewAPI(db *store.DB, clients map[string]*indexer.Client, networks []config.NetworkConfig, analyzer *analyzer.Analyzer) *API {
+	grantsPayNetwork = resolveGrantsPayNetwork(networks)
 	reg, err := registry.Load()
 	if err != nil {
 		// Fatal rather than degraded. A registry that failed to parse means
@@ -1070,6 +1071,7 @@ func (a *API) RegisterRoutes(serveMux *http.ServeMux) {
 	// Hidden operator page, registered on the bare mux so it stays out of
 	// /api/endpoints as well as the rail. See grants.go.
 	serveMux.HandleFunc("GET "+GrantsPath, a.HandleGrants)
+	serveMux.HandleFunc("POST "+GrantsPath, a.HandleGrants)
 
 	mux.HandleFunc("GET /api/endpoints", a.HandleEndpoints)
 	mux.HandleFunc("GET /api/version", a.HandleVersion)

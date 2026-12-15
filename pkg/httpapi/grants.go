@@ -12,12 +12,17 @@ package httpapi
 // unescaped, and it needs no change to the SPA.
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -28,15 +33,36 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gnoverse/gnoscope/pkg/config"
 	"github.com/gnoverse/gnoscope/pkg/grants"
 )
 
 // GrantsPath is the page's route.
 const GrantsPath = "/grants"
 
+// grantsPayNetwork is the network id grants are paid on: gnoland1 in the
+// default config, but a deployment may name the same chain "mainnet"
+// (gnoscope.com does). Reading sends under an id the config does not have
+// would read every grant as never received. NewAPI resolves it.
+var grantsPayNetwork = "gnoland1"
+
+// grantsPayNetworkIDs are the ids tried, in order, for the mainnet chain.
+var grantsPayNetworkIDs = []string{"gnoland1", "mainnet"}
+
+// resolveGrantsPayNetwork picks the configured id of the mainnet chain.
+func resolveGrantsPayNetwork(networks []config.NetworkConfig) string {
+	for _, id := range grantsPayNetworkIDs {
+		for _, n := range networks {
+			if n.ID == id {
+				return id
+			}
+		}
+	}
+	return grantsPayNetworkIDs[0]
+}
+
 const (
-	grantsSourceNetwork  = "onyx"     // where the realms were published
-	grantsPayNetwork     = "gnoland1" // where grants are paid
+	grantsSourceNetwork  = "onyx" // where the realms were published
 	grantsMeasureTTL     = 30 * time.Minute
 	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is stale soon; reruns are still throttled (lastStart)
 	grantsMeasureTimeout = 15 * time.Minute
@@ -577,6 +603,8 @@ type grantRow struct {
 	// Incomplete lists packages whose probes never got through: cost, due
 	// and delta are then lower bounds.
 	Incomplete []string
+	// Builds: the eligibility list's builds naming this address.
+	Builds []string
 }
 
 // grantRows applies the rule to a snapshot and what was received.
@@ -713,12 +741,159 @@ type grantsView struct {
 
 	// RefreshNote: a ?refresh=1 inside grantsRefreshMinInterval was ignored.
 	RefreshNote string
+
+	// Mode is grants.ModeNew or grants.ModeTopup. List is the parsed
+	// eligibility list (nil: none, every creator), ListText its input, echoed
+	// back so the next submit carries it. Blocked, non-empty, withholds the
+	// script and the CSV (a list that did not parse, a bad mode).
+	Mode     string
+	List     *grants.List
+	ListText string
+	Blocked  string
+	// With a list: Matched creators it names, AlreadyPaid of them with
+	// something received, Unmatched builds naming no testnet deployer,
+	// NoWorking matched creators with no working latest realm (nothing due).
+	Matched     int
+	AlreadyPaid int
+	Unmatched   []grants.Build
+	NoWorking   []grantRow
+	// PayRows: every row of the list (or all), for the CSV.
+	PayRows []grantRow
+	// TotalWithFees, ugnot: the payments plus the transaction fees.
+	TotalWithFees int64
 }
 
-// HandleGrants serves GET /grants. Query: sort, desc, min (GNOT), senders,
-// from, funder, refresh=1 to remeasure, format=sh for the script alone.
+// grantsMaxBody caps a POST to /grants: the list plus the other fields and
+// the multipart framing. It is below grantsMaxMemory, so a multipart upload
+// is parsed in memory and never spills to a temporary file.
+const (
+	grantsMaxBody   = grants.MaxListBytes + 64<<10
+	grantsMaxMemory = 2 * grantsMaxBody
+)
+
+// grantsForm reads the page's fields: the URL query on GET, query and body on
+// POST. The eligibility list is only ever read from a POST body (field list,
+// or an uploaded file listfile, which wins when non-empty), so it never lands
+// in a URL, an access log or the response cache key.
+func grantsForm(w http.ResponseWriter, r *http.Request) (q url.Values, list []byte, status int, err error) {
+	if r.Method != http.MethodPost {
+		return r.URL.Query(), nil, 0, nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, grantsMaxBody)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		err = r.ParseMultipartForm(grantsMaxMemory)
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+	} else {
+		err = r.ParseForm()
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return nil, nil, http.StatusRequestEntityTooLarge, fmt.Errorf("the form is over %d bytes: the eligibility list may be at most %d bytes", grantsMaxBody, grants.MaxListBytes)
+		}
+		return nil, nil, http.StatusBadRequest, fmt.Errorf("unreadable form")
+	}
+	list = []byte(r.PostForm.Get("list"))
+	if r.MultipartForm != nil {
+		if fhs := r.MultipartForm.File["listfile"]; len(fhs) > 0 && fhs[0].Size > 0 {
+			f, err := fhs[0].Open()
+			if err != nil {
+				return nil, nil, http.StatusBadRequest, fmt.Errorf("unreadable upload")
+			}
+			defer f.Close()
+			b, err := io.ReadAll(io.LimitReader(f, grants.MaxListBytes+1))
+			if err != nil {
+				return nil, nil, http.StatusBadRequest, fmt.Errorf("unreadable upload")
+			}
+			list = b
+		}
+	}
+	return r.Form, list, 0, nil
+}
+
+// grantsApplyList keeps the rows of the creators the list names, mapping
+// its paths to their deployers through the packages table.
+func (a *API) grantsApplyList(v *grantsView, all []grantRow, received map[string]int64) ([]grantRow, error) {
+	pk, err := a.db.GrantPackages(grantsSourceNetwork)
+	if err != nil {
+		return nil, err
+	}
+	creatorOf := make(map[string]string, len(pk))
+	isCreator := map[string]bool{}
+	for _, p := range pk {
+		creatorOf[p.Path] = p.Creator
+		isCreator[p.Creator] = true
+	}
+	res := v.List.Resolve(
+		func(p string) (string, bool) { c, ok := creatorOf[p]; return c, ok },
+		func(a string) bool { return isCreator[a] },
+	)
+	v.Unmatched = res.Unmatched
+	v.Matched = len(res.Creators)
+	out := make([]grantRow, 0, len(res.Creators))
+	in := map[string]bool{}
+	for _, row := range all {
+		if b, ok := res.Creators[row.Addr]; ok {
+			row.Builds = b
+			out = append(out, row)
+			in[row.Addr] = true
+		}
+	}
+	for c, b := range res.Creators {
+		if received[c] > 0 {
+			v.AlreadyPaid++
+		}
+		if !in[c] {
+			v.NoWorking = append(v.NoWorking, grantRow{Addr: c, Builds: b, Received: received[c]})
+		}
+	}
+	sort.Slice(v.NoWorking, func(i, j int) bool { return v.NoWorking[i].Addr < v.NoWorking[j].Addr })
+	return out, nil
+}
+
+// csvCell keeps a spreadsheet from reading a cell as a formula.
+func csvCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
+}
+
+// writeGrantsCSV writes the rows to pay, for the sheet's Message Log.
+func writeGrantsCSV(w io.Writer, rows []grantRow) error {
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"address", "builds", "realms counted", "cost GNOT", "due GNOT", "received GNOT", "pay GNOT"})
+	for _, r := range rows {
+		if r.Delta <= 0 {
+			continue
+		}
+		_ = cw.Write([]string{
+			r.Addr,
+			csvCell(strings.Join(r.Builds, "; ")),
+			csvCell(strings.Join(r.Realms, " ")),
+			strings.ReplaceAll(gnotString(r.CostUgnot), ",", ""),
+			strconv.FormatInt(r.Due, 10),
+			strings.ReplaceAll(gnotString(r.Received), ",", ""),
+			strconv.FormatInt(r.Delta, 10),
+		})
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+// HandleGrants serves GET and POST /grants. Fields: sort, desc, min (GNOT),
+// senders, from, funder, mode (new or topup), refresh=1 to remeasure,
+// format=sh for the script alone, format=csv for the rows to pay; on POST
+// only, list (or the upload listfile), the batch 2 eligibility list.
 func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	w.Header().Set("Cache-Control", "no-store")
+	q, listData, status, err := grantsForm(w, r)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
 	throttled := a.ensureGrants(q.Get("refresh") == "1")
 
 	g := &grantsState
@@ -746,6 +921,31 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		v.FormErrors = append(v.FormErrors, fmt.Sprintf("%q is not a gno address, ignored", b))
 	}
 	v.SendersText = strings.Join(senders, "\n")
+	// The eligibility list. One that does not parse withholds the script and
+	// the CSV: falling back to no list would pay every creator.
+	if r.Method != http.MethodPost && q.Has("list") {
+		v.FormErrors = append(v.FormErrors, "the eligibility list is only read from the form (POST), never from the URL: ignored")
+	}
+	if len(bytes.TrimSpace(listData)) > 0 {
+		v.ListText = string(listData)
+		l, err := grants.ParseList(listData)
+		if err != nil {
+			v.Blocked = "eligibility list: " + err.Error()
+			v.FormErrors = append(v.FormErrors, v.Blocked)
+		} else {
+			v.List = l
+		}
+	}
+	v.Mode = q.Get("mode")
+	switch {
+	case v.Mode == "" && v.ListText != "":
+		v.Mode = grants.ModeTopup // owner, 2026-12-15: batch 2 also tops up batch 1 recipients
+	case v.Mode == "":
+		v.Mode = grants.ModeTopup // no list: unchanged behaviour
+	case !grants.ValidMode(v.Mode):
+		v.Blocked = fmt.Sprintf("mode %q is neither %q nor %q", v.Mode, grants.ModeNew, grants.ModeTopup)
+		v.FormErrors = append(v.FormErrors, v.Blocked)
+	}
 	v.From = strings.TrimSpace(q.Get("from"))
 	v.Funder = strings.TrimSpace(q.Get("funder"))
 	if !q.Has("funder") {
@@ -845,6 +1045,20 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		all := grantRows(v.Snap, received)
+		if v.List != nil {
+			if all, err = a.grantsApplyList(&v, all, received); err != nil {
+				http.Error(w, "reading the packages table: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if v.Mode == grants.ModeNew {
+			// One payment per address: anything already received rules it out.
+			for i := range all {
+				if all[i].Received > 0 {
+					all[i].Delta = 0
+				}
+			}
+		}
 		var pay []grants.Payment
 		for _, row := range all {
 			v.TotalCost += row.CostUgnot
@@ -860,13 +1074,23 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sortGrantRows(v.Rows, v.Sort, v.Desc)
+		v.PayRows = all
+		sortGrantRows(v.PayRows, "addr", false)
+		if len(pay) > 0 {
+			t, _, fee := grants.Plan{Payments: pay}.Totals()
+			v.TotalWithFees = t*grants.Ugnot + fee
+		}
 		v.Incomplete = v.Snap.Incomplete
 		// No script from partial numbers: an incomplete row's delta is a
 		// lower bound, and a batch built on it underpays. None from a stale
 		// send index either: its received is too low, and that overpays.
 		// None either when From signed something the index does not hold.
-		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 && v.IndexStale == "" && v.SeqMismatch == "" && v.HaveSeq {
-			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay, Sequence: v.FromSeq}
+		// None either from a list that did not parse or a bad mode.
+		if grants.AddrRe.MatchString(v.From) && len(pay) > 0 && len(v.Incomplete) == 0 && v.IndexStale == "" && v.SeqMismatch == "" && v.HaveSeq && v.Blocked == "" {
+			plan := grants.Plan{From: v.From, Funder: v.Funder, Payments: pay, Sequence: v.FromSeq, Mode: v.Mode}
+			if v.List != nil {
+				plan.ListHash = v.List.Hash
+			}
 			if grants.AddrRe.MatchString(v.Funder) || v.Funder == "" {
 				s, err := grants.Script(plan)
 				if err != nil {
@@ -883,6 +1107,29 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if f := q.Get("format"); f == "sh" || f == "csv" {
+		if v.Blocked != "" {
+			http.Error(w, "no "+f+": "+v.Blocked+".", http.StatusConflict)
+			return
+		}
+	}
+	if q.Get("format") == "csv" {
+		switch {
+		case v.Snap == nil:
+			http.Error(w, "no csv: measurement not ready", http.StatusConflict)
+		case len(v.Incomplete) > 0:
+			http.Error(w, "no csv: the measurement is incomplete, so the amounts due are too low.", http.StatusConflict)
+		case v.IndexStale != "":
+			http.Error(w, "no csv: "+v.IndexStale+".", http.StatusConflict)
+		default:
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="gnome-tavern-grants-`+v.Mode+`.csv"`)
+			if err := writeGrantsCSV(w, v.PayRows); err != nil {
+				log.Printf("grants: csv: %v", err)
+			}
+		}
+		return
+	}
 	if q.Get("format") == "sh" {
 		if n := len(v.Incomplete); n > 0 {
 			http.Error(w, fmt.Sprintf("no script: the measurement is incomplete, %d probes failed transiently (rate limit, 5xx or timeout) after retries, so the amounts due are too low. Load %s?refresh=1 to measure again.", n, GrantsPath), http.StatusConflict)
@@ -906,7 +1153,11 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keep := r.URL.Query()
+	keep := url.Values{}
+	for k, vs := range q {
+		keep[k] = vs
+	}
+	keep.Del("list")
 	keep.Del("sort")
 	keep.Del("desc")
 	keep.Del("refresh")
@@ -931,6 +1182,10 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 		return done * 100 / total
 	},
 	"sortLink": func(v grantsView, key string) string {
+		if v.ListText != "" {
+			// A GET link would drop the list, which only travels in a POST.
+			return "#"
+		}
 		desc := "1"
 		if v.Sort == key && v.Desc {
 			desc = "0"
@@ -951,6 +1206,15 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 		return " ▲"
 	},
 	"secs": func(d time.Duration) string { return d.Round(100 * time.Millisecond).String() },
+	// listed: a list is in the form, so a GET sort link would drop it.
+	"listed": func(v grantsView) bool { return v.ListText != "" },
+	"isURL":  func(s string) bool { return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") },
+	"total": func(v grantsView) int {
+		if v.List == nil {
+			return 0
+		}
+		return len(v.List.Builds)
+	},
 }).Parse(grantsHTML))
 
 const grantsHTML = `<!doctype html>
@@ -985,9 +1249,22 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 {{if .Snap}}<p class="muted">{{.PayNet}} send index at height {{.IndexedHeight}}, chain head {{if .ChainHead}}{{.ChainHead}}{{else}}unknown{{end}}.</p>{{end}}
 {{if .IndexStale}}<div class="banner err" role="alert"><b>Send index stale: no script.</b> {{.IndexStale}}. Received amounts would be read too low and paid again. Reload once the index has caught up.</div>{{end}}
 
+{{if .List}}
+<h2>Eligibility list: mode {{.Mode}}</h2>
+<p class="muted">{{if .List.CSV}}Screening sheet: only rows with Status "Passed to next round" are read{{range $k, $n := .List.Status}}; {{$k}} {{$n}}{{end}}.{{else}}Plain lines of addresses and paths.{{end}} List sha256 <code>{{.List.Hash}}</code>, pinned in the script. {{if eq .Mode "new"}}Mode new pays the whole grant, only to addresses that received nothing yet.{{else}}Mode topup pays due minus received, rounded up to 50.{{end}}</p>
+<div class="tiles">
+<div class="tile">eligible builds<b>{{total .}}</b></div>
+<div class="tile">matched creators<b>{{.Matched}}</b></div>
+<div class="tile">already paid (batch 1)<b>{{.AlreadyPaid}}</b></div>
+<div class="tile">to pay now<b>{{.PositiveDeltas}}</b></div>
+<div class="tile">total, GNOT<b>{{num .TotalDelta}}</b></div>
+<div class="tile">with fees, GNOT<b>{{gnot .TotalWithFees}}</b></div>
+<div class="tile">unmatched<b>{{len .Unmatched}}</b></div>
+</div>
+{{end}}
 {{if .Snap}}
 <div class="tiles">
-<div class="tile">addresses<b>{{len .Snap.Creators}}</b></div>
+<div class="tile">addresses<b>{{if .List}}{{len .Rows}}{{else}}{{len .Snap.Creators}}{{end}}</b></div>
 <div class="tile">cost, GNOT<b>{{gnot .TotalCost}}</b></div>
 <div class="tile">due, GNOT<b>{{num .TotalDue}}</b></div>
 <div class="tile">received, GNOT<b>{{gnot .TotalReceived}}</b></div>
@@ -996,8 +1273,14 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 </div>
 {{end}}
 
-<form method="get">
+<form id="gf" method="post" action="" enctype="multipart/form-data">
 <input type="hidden" name="sort" value="{{.Sort}}">{{if .Desc}}<input type="hidden" name="desc" value="1">{{end}}
+<label for="list">Eligibility list (batch 2): the screening sheet's CSV export, or plain lines of addresses and gno.land/r or gno.land/p paths. Empty: every creator. At most 2 MB, 5,000 rows; never logged or cached.</label>
+<textarea id="list" name="list" rows="6" spellcheck="false">{{.ListText}}</textarea>
+<label for="listfile">or upload the CSV (replaces the text above)</label>
+<input id="listfile" name="listfile" type="file" accept=".csv,.txt,text/csv,text/plain">
+<label for="mode">Mode</label>
+<select id="mode" name="mode"><option value="new"{{if eq .Mode "new"}} selected{{end}}>new: only addresses that received nothing yet, whole grant</option><option value="topup"{{if eq .Mode "topup"}} selected{{end}}>topup: due minus received, rounded up to 50</option></select>
 <label for="min">Show rows with a delta of at least (GNOT)</label>
 <input id="min" name="min" type="number" step="50" value="{{.Min}}">
 <label for="from">Sending gnokey address (signs the batch on {{.PayNet}})</label>
@@ -1019,9 +1302,24 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 {{else if .IndexStale}}<p class="err">Script withheld until the {{.PayNet}} send index is current.</p>
 {{else if .SeqMismatch}}<div class="banner err" role="alert"><b>Sending address out of step: no script.</b> {{if .HaveSeq}}Sequence {{.FromSeq}}, {{.FromSent}} transactions indexed. {{end}}{{.SeqMismatch}}. If a batch was just sent, rerun that script file, or reload once the index has caught up.</div>
 {{else if .Script}}
-<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions. <a href="?{{.Query}}&format=sh" rel="nofollow">Download script</a></p>
+<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions, mode {{.Mode}}. {{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a href="?{{.Query}}&format=sh" rel="nofollow">Download script</a> · <a href="?{{.Query}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}}</p>
 <pre>{{.Script}}</pre>
 {{else if .Snap}}<p class="muted">Fill in the sending gnokey address to get the script for every positive delta.</p>{{end}}
+
+{{if .List}}{{if .Unmatched}}
+<h2>Unmatched: {{len .Unmatched}} eligible builds name no {{.SourceNet}} deployer</h2>
+<p class="muted">None of their paths is a published package and none of their addresses deployed one. They are not paid until the sheet is fixed.</p>
+<table><thead><tr><th>row</th><th>build</th><th>DoraHacks</th><th>paths found</th><th>addresses found</th></tr></thead><tbody>
+{{range .Unmatched}}<tr><td>{{.Row}}</td><td>{{.Name}}</td><td>{{if isURL .Page}}<a href="{{.Page}}" rel="noopener noreferrer">{{.Page}}</a>{{else}}{{.Page}}{{end}}</td>
+<td>{{range .Paths}}<small class="p">{{.}}</small>{{else}}<span class="muted">none</span>{{end}}</td>
+<td>{{range .Addrs}}<small class="p">{{.}}</small>{{end}}{{range .BadAddrs}}<small class="p err">{{.}} (bad checksum)</small>{{end}}</td></tr>
+{{end}}</tbody></table>
+{{end}}{{if .NoWorking}}
+<h2>Matched, nothing due: {{len .NoWorking}} deployers without a working latest realm</h2>
+<table><thead><tr><th>address</th><th>builds</th><th class="n">received</th></tr></thead><tbody>
+{{range .NoWorking}}<tr><td>{{.Addr}}</td><td>{{range .Builds}}<small class="p">{{.}}</small>{{end}}</td><td class="n">{{gnot .Received}}</td></tr>{{end}}
+</tbody></table>
+{{end}}{{end}}
 
 {{if .Snap}}
 <table>
@@ -1036,7 +1334,7 @@ small.p{display:block;color:#666;font:12px ui-monospace,monospace}
 </tr></thead><tbody>
 {{range .Rows}}<tr>
 <td><a href="/address/{{.Addr}}?network={{$.SourceNet}}">{{.Addr}}</a><br><a class="muted" href="/address/{{.Addr}}?network={{$.PayNet}}">on {{$.PayNet}}</a></td>
-<td>{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}{{if .Incomplete}}<b class="err">incomplete</b>{{range .Incomplete}}<small class="p err">{{.}} (not measured)</small>{{end}}{{end}}</td>
+<td>{{range .Builds}}<b>{{.}}</b><br>{{end}}{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}{{if .Incomplete}}<b class="err">incomplete</b>{{range .Incomplete}}<small class="p err">{{.}} (not measured)</small>{{end}}{{end}}</td>
 <td class="n">{{gnot .CostUgnot}}</td>
 <td class="n">{{num .Due}}</td>
 <td class="n">{{gnot .Received}}</td>

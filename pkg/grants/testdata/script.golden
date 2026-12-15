@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# Gnome Tavern gas grants, next batch: what each address is still owed.
+# Gnome Tavern gas grants, next batch.
+# Mode new: first grants only, to eligible addresses that received nothing yet.
+# Eligibility list sha256: 5f0c6b3a1e7d2c9b8a4f6e0d1c2b3a4958677685a4b3c2d1e0f9e8d7c6b5a493
 # 2 payments, 150 GNOT, 1 transactions, from g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0 on gnoland-1,
 # funded from g1sm2t7za0ccyheep280ne4g2rtkz5wyj48nq3u3: send 152 GNOT to g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0 first.
 # A grant is the smallest multiple of 50 GNOT above the summed measured deploy cost of the
-# address's working realms, 50 minimum; this pays the difference with what was already
-# received, in steps of 50.
+# address's working realms, 50 minimum. Mode topup pays the difference with what was
+# already received, in steps of 50; mode new pays the whole grant, only to addresses
+# that received nothing.
 set -euo pipefail
+MODE="new"
+LIST_SHA256="5f0c6b3a1e7d2c9b8a4f6e0d1c2b3a4958677685a4b3c2d1e0f9e8d7c6b5a493"
+echo "Mode $MODE, eligibility list $LIST_SHA256: 2 payments, 150 GNOT."
 KEY="${KEY:?set KEY to the gnokey key name}"
 FROM="g1ugke9x9ylrlex0lxcgw7eu0mdftvcrgglru0l0"
 REMOTE="https://rpc.gno.land:443"
 CHAIN="gnoland-1"
 BATCH=100
 NEED_UGNOT=150002671
-STATE="${HOME}/.gnome-tavern-grants/${FROM}/2121e9d46515"
+STATE="${HOME}/.gnome-tavern-grants/${FROM}/${MODE}-b61ab0d06086"
 mkdir -p "$STATE"
 # One run at a time per key, for the whole run: two runs (this list twice, or
 # two lists of $FROM) would read the same sequence and markers, and each sign
