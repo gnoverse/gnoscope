@@ -90,7 +90,7 @@ func TestGrantsEligibilityList(t *testing.T) {
 		upload     bool
 		pays, not  []string
 	}{
-		{"new by default", "", false, []string{grantB + " 150\n", `MODE="new"`}, []string{grantA + " ", grantC}},
+		{"topup by default", "", false, []string{grantA + " 50\n", grantB + " 150\n", `MODE="topup"`}, []string{grantC}},
 		{"new, uploaded", "new", true, []string{grantB + " 150\n", `MODE="new"`}, []string{grantA + " ", grantC}},
 		{"topup", "topup", false, []string{grantA + " 50\n", grantB + " 150\n", `MODE="topup"`}, []string{grantC}},
 	} {
@@ -127,7 +127,7 @@ func TestGrantsEligibilityList(t *testing.T) {
 	}
 
 	// The page: summary, builds per row, the unmatched table.
-	rec := grantsPost(t, a, map[string]string{"from": grantFrom, "list": list}, "")
+	rec := grantsPost(t, a, map[string]string{"from": grantFrom, "list": list, "mode": "new"}, "")
 	page := rec.Body.String()
 	for _, want := range []string{
 		"Eligibility list: mode new",

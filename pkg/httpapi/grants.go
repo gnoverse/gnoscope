@@ -33,15 +33,36 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gnoverse/gnoscope/pkg/config"
 	"github.com/gnoverse/gnoscope/pkg/grants"
 )
 
 // GrantsPath is the page's route.
 const GrantsPath = "/grants"
 
+// grantsPayNetwork is the network id grants are paid on: gnoland1 in the
+// default config, but a deployment may name the same chain "mainnet"
+// (gnoscope.com does). Reading sends under an id the config does not have
+// would read every grant as never received. NewAPI resolves it.
+var grantsPayNetwork = "gnoland1"
+
+// grantsPayNetworkIDs are the ids tried, in order, for the mainnet chain.
+var grantsPayNetworkIDs = []string{"gnoland1", "mainnet"}
+
+// resolveGrantsPayNetwork picks the configured id of the mainnet chain.
+func resolveGrantsPayNetwork(networks []config.NetworkConfig) string {
+	for _, id := range grantsPayNetworkIDs {
+		for _, n := range networks {
+			if n.ID == id {
+				return id
+			}
+		}
+	}
+	return grantsPayNetworkIDs[0]
+}
+
 const (
-	grantsSourceNetwork  = "onyx"     // where the realms were published
-	grantsPayNetwork     = "gnoland1" // where grants are paid
+	grantsSourceNetwork  = "onyx" // where the realms were published
 	grantsMeasureTTL     = 30 * time.Minute
 	grantsIncompleteTTL  = 2 * time.Minute // an incomplete measurement is stale soon; reruns are still throttled (lastStart)
 	grantsMeasureTimeout = 15 * time.Minute
@@ -918,7 +939,7 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	v.Mode = q.Get("mode")
 	switch {
 	case v.Mode == "" && v.ListText != "":
-		v.Mode = grants.ModeNew
+		v.Mode = grants.ModeTopup // owner, 2026-12-15: batch 2 also tops up batch 1 recipients
 	case v.Mode == "":
 		v.Mode = grants.ModeTopup // no list: unchanged behaviour
 	case !grants.ValidMode(v.Mode):

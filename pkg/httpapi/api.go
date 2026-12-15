@@ -137,6 +137,7 @@ type API struct {
 func (a *API) SetClearance(cfg discover.ClearanceConfig) { a.clearance = cfg }
 
 func NewAPI(db *store.DB, clients map[string]*indexer.Client, networks []config.NetworkConfig, analyzer *analyzer.Analyzer) *API {
+	grantsPayNetwork = resolveGrantsPayNetwork(networks)
 	reg, err := registry.Load()
 	if err != nil {
 		// Fatal rather than degraded. A registry that failed to parse means
