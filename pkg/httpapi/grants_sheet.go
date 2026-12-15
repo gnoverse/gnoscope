@@ -119,13 +119,26 @@ func newGrantsSheet(exportURL string) *grantsSheet {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")
 				}
-				if req.URL.Scheme != "https" || req.URL.Host != grantsSheetHost {
+				// Google answers the export with a 307 to a per-request
+				// *.googleusercontent.com host (measured 2026-12-15), so that
+				// suffix is allowed; nothing else is.
+				if !grantsSheetRedirectOK(req.URL) {
 					return fmt.Errorf("redirected off https://%s (to host %q)", grantsSheetHost, req.URL.Hostname())
 				}
 				return nil
 			},
 		},
 	}
+}
+
+// grantsSheetRedirectOK: a redirect of the export may only go to https on
+// docs.google.com or a *.googleusercontent.com host, with no port and no user.
+func grantsSheetRedirectOK(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" {
+		return false
+	}
+	h := u.Hostname()
+	return h == grantsSheetHost || strings.HasSuffix(h, ".googleusercontent.com")
 }
 
 // grantsSheetState is what the page shows about the sheet.

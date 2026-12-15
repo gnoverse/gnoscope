@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -352,5 +353,29 @@ func TestGrantsSetConfig(t *testing.T) {
 				t.Errorf("sheet %v from %q mode %q", a.grantsSheet != nil, a.grantsFrom, a.grantsMode)
 			}
 		})
+	}
+}
+
+func TestGrantsSheetRedirectOK(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"https://docs.google.com/spreadsheets/d/x/export?format=csv", true},
+		{"https://doc-00-0k-sheets.googleusercontent.com/export/a/b/1/2/*/x?format=csv&gid=0", true},
+		{"http://doc-00-0k-sheets.googleusercontent.com/export/x", false},
+		{"https://googleusercontent.com.evil.example/x", false},
+		{"https://evilgoogleusercontent.com/x", false},
+		{"https://doc.googleusercontent.com:8443/x", false},
+		{"https://u:p@doc.googleusercontent.com/x", false},
+		{"https://evil.example.com/x", false},
+	} {
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := grantsSheetRedirectOK(u); got != tc.want {
+			t.Errorf("grantsSheetRedirectOK(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }
