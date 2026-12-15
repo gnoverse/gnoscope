@@ -771,6 +771,9 @@ type grantsView struct {
 	SheetRows       int
 	SheetPassed     int
 	SheetPin        string // "sha:<List.Hash>" when the list is the sheet
+
+	// Stats: the batch at a glance, display only (grants_stats.go).
+	Stats *grantsStats
 }
 
 // grantsMaxBody caps a POST to /grants: the list plus the other fields and
@@ -1127,6 +1130,13 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			t, _, fee := grants.Plan{Payments: pay}.Totals()
 			v.TotalWithFees = t*grants.Ugnot + fee
 		}
+		// Display only: a failed read leaves the chart empty, never the page.
+		now := time.Now().UTC()
+		daily, derr := a.db.GrantsReceivedDaily(grantsPayNetwork, senders, grants.Memo, now.AddDate(0, 0, -(grantsDailyDays-1)).Format("2006-01-02"))
+		if derr != nil {
+			log.Printf("grants: daily sends: %v", derr)
+		}
+		v.Stats = grantsBuildStats(all, v.Mode, daily, derr, now)
 		v.Incomplete = v.Snap.Incomplete
 		// No script from partial numbers: an incomplete row's delta is a
 		// lower bound, and a batch built on it underpays. None from a stale
@@ -1287,6 +1297,7 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 	// Display only: none of these feed the amounts, the CSV or the script.
 	"short":   grantsShortAddr,
 	"balance": grantsBalanceGnot,
+	"kind":    grantKind,
 	"settled": func(rows []grantRow) int {
 		n := 0
 		for _, r := range rows {
@@ -1401,6 +1412,22 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 .copy{display:none} .js .copy{display:inline-block}
 .js [data-copy]{cursor:copy} .copied::after{content:" ✓ copied";color:var(--green)}
 .rules{color:var(--fg2);max-width:90ch;font-size:12px} .rules summary{color:var(--fg);font-size:14px} .rules p{margin-top:8px}
+.k-new{fill:var(--accent);background:var(--accent)} .k-topup{fill:var(--amber);background:var(--amber)} .k-settled{fill:var(--fg2);fill-opacity:.55} i.k-settled{background:var(--fg2);opacity:.55}
+.k-empty{fill:var(--bg3)}
+.kind .cap .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:baseline}
+.kind .big small{font-variant-numeric:tabular-nums}
+.glance > summary{list-style:none;display:flex;align-items:center;gap:8px} .glance > summary::-webkit-details-marker{display:none}
+.glance > summary::before{content:"▸";color:var(--fg2);font-size:12px} .glance[open] > summary::before{content:"▾"}
+.vizgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:18px 28px;margin-top:14px}
+.vizgrid figure{margin:0;min-width:0}
+.vizgrid figcaption{font-size:12px;font-weight:600;margin-bottom:8px}
+svg.viz{display:block;width:100%;height:auto;overflow:visible}
+.viz text{font:12px var(--mono);fill:var(--fg);font-variant-numeric:tabular-nums}
+.viz text.s{font-size:11px} .viz text.m{fill:var(--fg2)}
+.viz rect.k{stroke:var(--bg2);stroke-width:1}
+.viz .ax{stroke:var(--border);stroke-width:1}
+.viz .ref{stroke:var(--fg);stroke-width:1.5;stroke-dasharray:4 3}
+.pill.t-new{color:var(--accent);border-color:var(--accent)} .pill.t-topup{color:var(--amber);border-color:var(--amber)}
 @media (max-width:600px){.gt{padding:18px 12px 48px;gap:16px}.card{padding:14px}.big{font-size:22px}.fund .big{font-size:28px}}
 </style></head><body>
 <main class="gt">
@@ -1426,7 +1453,25 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 <div class="card"><div class="cap">Already received</div><div class="big">{{gnot .TotalReceived}} <small>GNOT</small></div><div class="note">{{if .List}}{{.AlreadyPaid}} addresses paid before{{else}}from the grant senders{{end}}</div></div>
 <div class="card hl"><div class="cap">To send now</div><div class="big">{{num .TotalDelta}} <small>GNOT</small></div><div class="note">{{.PositiveDeltas}} payments{{if .TotalWithFees}}, {{gnot .TotalWithFees}} GNOT with fees{{end}} · mode {{.Mode}}</div></div>
 <div class="card{{if .Unmatched}} warn{{end}}"><div class="cap">Unmatched rows</div><div class="big">{{if .List}}{{len .Unmatched}}{{else}}<span class="muted">–</span>{{end}}</div><div class="note">{{if .List}}{{if .Unmatched}}sheet rows naming no deployer: not paid{{else}}every sheet row matched{{end}}{{else}}load the sheet in step 1{{end}}</div></div>
+{{with .Stats}}
+<div class="card kind"><div class="cap"><i class="sw k-new"></i>New</div><div class="big">{{.New.N}} <small>· {{num .New.Pay}} GNOT</small></div><div class="note">nothing received yet, whole grant</div></div>
+<div class="card kind"><div class="cap"><i class="sw k-topup"></i>Top-up</div><div class="big">{{.Topup.N}} <small>· {{num .Topup.Pay}} GNOT</small></div><div class="note">{{if .ModeNew}}top-ups are not paid in mode new{{else}}received before, still owed{{end}}</div></div>
+<div class="card kind"><div class="cap"><i class="sw k-settled"></i>Settled</div><div class="big">{{.Settled.N}} <small>· 0 GNOT</small></div><div class="note">nothing to pay now, {{gnot .Settled.Received}} GNOT received</div></div>
+{{end}}
 </section>
+{{with .Stats}}
+<section class="card" aria-labelledby="glance">
+<details class="glance" open><summary><h2 id="glance">Batch at a glance</h2></summary>
+<div class="vizgrid">
+<figure><figcaption>GNOT to send now, new vs top-up</figcaption>{{.Split}}</figure>
+<figure><figcaption>Top 10 addresses by amount to pay</figcaption>{{.Top}}</figure>
+<figure><figcaption>Addresses per grant due, by type</figcaption>{{.Due}}</figure>
+<figure><figcaption>Addresses per measured publish cost, 50 GNOT minimum dashed</figcaption>{{.Cost}}</figure>
+<figure><figcaption>GNOT received per day from the grant senders, last 90 days</figcaption>{{.Daily}}</figure>
+</div>
+</details>
+</section>
+{{end}}
 {{end}}
 
 <section class="card" aria-labelledby="s1">
@@ -1496,6 +1541,7 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 <th class="n"><a href="{{sortLink . "cost"}}">cost, GNOT{{arrow . "cost"}}</a></th>
 <th class="n"><a href="{{sortLink . "due"}}">due{{arrow . "due"}}</a></th>
 <th class="n"><a href="{{sortLink . "received"}}">received{{arrow . "received"}}</a></th>
+<th>type</th>
 <th class="n"><a href="{{sortLink . "delta"}}">to pay{{arrow . "delta"}}</a></th>
 <th class="n">{{.PayNet}} balance</th>
 </tr></thead><tbody>
@@ -1505,10 +1551,11 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 <td class="n">{{gnot .CostUgnot}}</td>
 <td class="n">{{num .Due}}</td>
 <td class="n">{{if .Received}}{{gnot .Received}}{{else}}<span class="muted">0</span>{{end}}</td>
+<td>{{$k := kind .}}{{if eq $k "new"}}<span class="pill t-new">new</span>{{else if eq $k "topup"}}<span class="pill t-topup">top-up</span>{{else}}<span class="pill">paid</span>{{end}}</td>
 <td class="n">{{if gt .Delta 0}}<span class="pill pay">{{num .Delta}}</span>{{else}}<span class="pill ok">paid</span>{{end}}</td>
 <td class="n">{{with balance .Balance}}{{.}}{{else}}<span class="muted" title="not read">–</span>{{end}}</td>
-</tr>{{else}}<tr><td colspan="7" class="muted">No address matches.</td></tr>{{end}}
-{{if and .Rows (eq $settled (len .Rows))}}<tr class="onlysettled"><td colspan="7" class="muted">Nothing to pay in this view: every row is already paid.</td></tr>{{end}}
+</tr>{{else}}<tr><td colspan="8" class="muted">No address matches.</td></tr>{{end}}
+{{if and .Rows (eq $settled (len .Rows))}}<tr class="onlysettled"><td colspan="8" class="muted">Nothing to pay in this view: every row is already paid.</td></tr>{{end}}
 </tbody></table></div>
 </section>
 

@@ -76,6 +76,54 @@ func (d *DB) TxsFrom(network, addr string) (int64, error) {
 	return n, err
 }
 
+// GrantDay is one UTC day of grant sends: Day is "2006-01-02", Ugnot the sum.
+type GrantDay struct {
+	Day   string
+	Ugnot int64
+}
+
+// GrantsReceivedDaily sums the same sends as GrantsReceived per UTC day, from
+// since (a "2006-01-02" day, inclusive) on, oldest first. One query over
+// idx_sends_block_time; display only, it never feeds an amount.
+func (d *DB) GrantsReceivedDaily(network string, senders []string, memo, since string) ([]GrantDay, error) {
+	if len(senders) == 0 && memo == "" {
+		return nil, nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	args := []any{network, since}
+	var match []string
+	if len(senders) > 0 {
+		for _, s := range senders {
+			args = append(args, s)
+		}
+		match = append(match, `b.from_address IN (?`+strings.Repeat(",?", len(senders)-1)+`)`)
+	}
+	if memo != "" {
+		args = append(args, memo)
+		match = append(match, `EXISTS (SELECT 1 FROM tx_memos m WHERE m.network = b.network AND m.tx_hash = b.tx_hash AND m.memo = ?)`)
+	}
+	rows, err := d.db.Query(`
+		SELECT substr(b.block_time, 1, 10) AS day, SUM(COALESCE(b.ugnot_amount, 0))
+		FROM bank_sends b
+		WHERE b.network = ? AND b.block_time >= ? AND b.success AND (`+strings.Join(match, " OR ")+`)
+		GROUP BY day ORDER BY day`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GrantDay
+	for rows.Next() {
+		var g GrantDay
+		if err := rows.Scan(&g.Day, &g.Ugnot); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 // GrantsReceived sums successful bank sends on a network, per recipient, in
 // ugnot: every send from any of senders, plus every send in a transaction
 // whose memo is memo (empty: no memo match), whoever signed it. The memo leg
