@@ -1070,6 +1070,7 @@ func (a *API) RegisterRoutes(serveMux *http.ServeMux) {
 	// Hidden operator page, registered on the bare mux so it stays out of
 	// /api/endpoints as well as the rail. See grants.go.
 	serveMux.HandleFunc("GET "+GrantsPath, a.HandleGrants)
+	serveMux.HandleFunc("POST "+GrantsPath, a.HandleGrants)
 
 	mux.HandleFunc("GET /api/endpoints", a.HandleEndpoints)
 	mux.HandleFunc("GET /api/version", a.HandleVersion)
