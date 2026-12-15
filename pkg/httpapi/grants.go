@@ -761,6 +761,16 @@ type grantsView struct {
 	PayRows []grantRow
 	// TotalWithFees, ugnot: the payments plus the transaction fees.
 	TotalWithFees int64
+
+	// SheetConfigured: a review sheet is set in server config. Sheet: the list
+	// is the fetched sheet (no list posted), never echoed into the form; its
+	// downloads are GET links pinning List.Hash. SheetRows and SheetPassed
+	// count its data rows and the ones that passed screening.
+	SheetConfigured bool
+	Sheet           *grantsSheetState
+	SheetRows       int
+	SheetPassed     int
+	SheetPin        string // "sha:<List.Hash>" when the list is the sheet
 }
 
 // grantsMaxBody caps a POST to /grants: the list plus the other fields and
@@ -923,21 +933,55 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	v.SendersText = strings.Join(senders, "\n")
 	// The eligibility list. One that does not parse withholds the script and
 	// the CSV: falling back to no list would pay every creator.
-	if r.Method != http.MethodPost && q.Has("list") {
+	// list=sha:<hash> in the URL is not a list but the pin a download of the
+	// review sheet carries: the hash of the list the page was rendered from.
+	pin, pinned := strings.CutPrefix(r.URL.Query().Get("list"), grantsSheetPinPrefix)
+	if r.Method != http.MethodPost && q.Has("list") && !pinned {
 		v.FormErrors = append(v.FormErrors, "the eligibility list is only read from the form (POST), never from the URL: ignored")
 	}
+	// No list posted and a review sheet configured: the sheet is the list. A
+	// posted list or upload overrides it. A sheet that cannot be had withholds
+	// the script: falling back to no list would pay every creator.
+	v.SheetConfigured = a.grantsSheet != nil
+	fromSheet := false
+	if len(bytes.TrimSpace(listData)) == 0 && a.grantsSheet != nil {
+		f := q.Get("format")
+		st := a.grantsSheet.get(q.Get("reload") == "1" && f != "sh" && f != "csv")
+		v.Sheet = &st
+		switch {
+		case st.Copy == nil:
+			v.Blocked = "the review sheet could not be fetched (" + st.Err + "): upload its CSV export in step 1"
+			v.FormErrors = append(v.FormErrors, v.Blocked)
+		case len(bytes.TrimSpace(st.Copy.Data)) == 0:
+			v.Blocked = "the review sheet is empty: upload its CSV export in step 1"
+			v.FormErrors = append(v.FormErrors, v.Blocked)
+		default:
+			listData, fromSheet = st.Copy.Data, true
+		}
+	}
 	if len(bytes.TrimSpace(listData)) > 0 {
-		v.ListText = string(listData)
+		if !fromSheet {
+			v.ListText = string(listData)
+		}
 		l, err := grants.ParseList(listData)
 		if err != nil {
 			v.Blocked = "eligibility list: " + err.Error()
 			v.FormErrors = append(v.FormErrors, v.Blocked)
 		} else {
 			v.List = l
+			if fromSheet {
+				for _, n := range l.Status {
+					v.SheetRows += n
+				}
+				v.SheetPassed = l.Status[grants.StatusPassed]
+				v.SheetPin = grantsSheetPinPrefix + l.Hash
+			}
 		}
 	}
 	v.Mode = q.Get("mode")
 	switch {
+	case v.Mode == "" && a.grantsMode != "":
+		v.Mode = a.grantsMode // server config, GNOSCOPE_GRANTS_MODE
 	case v.Mode == "" && v.ListText != "":
 		v.Mode = grants.ModeTopup // owner, 2026-12-15: batch 2 also tops up batch 1 recipients
 	case v.Mode == "":
@@ -947,6 +991,9 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		v.FormErrors = append(v.FormErrors, v.Blocked)
 	}
 	v.From = strings.TrimSpace(q.Get("from"))
+	if !q.Has("from") && a.grantsFrom != "" {
+		v.From = a.grantsFrom // server config, GNOSCOPE_GRANTS_FROM
+	}
 	v.Funder = strings.TrimSpace(q.Get("funder"))
 	if !q.Has("funder") {
 		v.Funder = grantsDefaultFunder
@@ -1112,6 +1159,19 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no "+f+": "+v.Blocked+".", http.StatusConflict)
 			return
 		}
+		// A download of the review sheet must be of the list the page showed:
+		// the sheet may have been edited since, and the cache refreshed.
+		switch {
+		case fromSheet && !pinned:
+			http.Error(w, "no "+f+": a download of the review sheet must name the list it was reviewed with (list=sha:<sha256>). Reload "+GrantsPath+" and use its download links.", http.StatusConflict)
+			return
+		case fromSheet && pin != v.List.Hash:
+			http.Error(w, "no "+f+": the review sheet changed since the page was loaded (list sha256 "+pin+" reviewed, "+v.List.Hash+" now). Reload "+GrantsPath+", review the rows again, then download.", http.StatusConflict)
+			return
+		case pinned && !fromSheet:
+			http.Error(w, "no "+f+": the link pins the review sheet (list=sha:…) but the sheet is not the list loaded. Reload "+GrantsPath+".", http.StatusConflict)
+			return
+		}
 	}
 	if q.Get("format") == "csv" {
 		switch {
@@ -1162,6 +1222,15 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	keep.Del("desc")
 	keep.Del("refresh")
 	keep.Del("format")
+	keep.Del("reload")
+	// Defaults from server config go into the links, so a download names the
+	// sender and mode the page showed.
+	if !q.Has("from") && a.grantsFrom != "" {
+		keep.Set("from", v.From)
+	}
+	if !q.Has("mode") && a.grantsMode != "" {
+		keep.Set("mode", v.Mode)
+	}
 	v.Query = keep.Encode()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1362,6 +1431,10 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 
 <section class="card" aria-labelledby="s1">
 <div class="step"><span class="no">Step 1</span><h2 id="s1">Load the screening sheet and pick the mode</h2></div>
+{{with .Sheet}}{{with .Copy}}<p class="sub" role="status">Loaded from the review sheet, fetched {{.At.UTC.Format "15:04"}} UTC, {{$.SheetRows}} rows, {{$.SheetPassed}} passed. <a class="btn quiet" href="?{{if $.Query}}{{$.Query}}&{{end}}reload=1" rel="nofollow">Reload sheet</a></p>{{end}}
+{{if .Err}}<div class="alert" role="alert" style="margin-top:10px"><b class="err">Review sheet fetch failed{{if .Copy}}, showing the last good copy{{end}}.</b> {{.ErrAt.UTC.Format "15:04"}} UTC: {{.Err}}.{{if .Copy}} The rows below are from the copy fetched {{.Copy.At.UTC.Format "15:04"}} UTC.{{else}} Upload the sheet's CSV export below.{{end}}</div>{{end}}
+{{if .ReloadWait}}<p class="sub">The sheet reloads at most once every 30s; showing the copy above. Try again in {{secs .ReloadWait}}.</p>{{end}}
+{{else}}{{if .SheetConfigured}}<p class="sub">The uploaded or pasted list overrides the review sheet. <a href="?">Back to the review sheet</a></p>{{end}}{{end}}
 <form id="gf" method="post" action="" enctype="multipart/form-data">
 <input type="hidden" name="sort" value="{{.Sort}}">{{if .Desc}}<input type="hidden" name="desc" value="1">{{end}}
 <div class="field"><label for="listfile">Screening sheet (CSV)</label>
@@ -1457,13 +1530,14 @@ pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-r
 <div class="step"><span class="no">Step 4</span><h2 id="s4">Download and run the script</h2></div>
 {{if and .Script (not .Incomplete) (not .IndexStale) (not .SeqMismatch)}}
 <p class="sub">Run it with KEY set to the gnokey key name of {{.From}}. It checks the chain before it signs.</p>
-<div class="actions">{{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button class="quiet" form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a class="btn" href="?{{.Query}}&format=sh" rel="nofollow">Download script</a> <a class="btn quiet" href="?{{.Query}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}} <button type="button" class="quiet copy" data-copy="#script">Copy script</button></div>
+<div class="actions">{{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button class="quiet" form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a class="btn" href="?{{.Query}}{{with .SheetPin}}&list={{.}}{{end}}&format=sh" rel="nofollow">Download script</a> <a class="btn quiet" href="?{{.Query}}{{with .SheetPin}}&list={{.}}{{end}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}} <button type="button" class="quiet copy" data-copy="#script">Copy script</button></div>
 <pre id="script">{{.Script}}</pre>
 {{else}}<p class="muted" style="margin-top:10px">The script appears here once step 3 shows an amount.</p>{{end}}
 </section>
 {{end}}
 
 <details class="rules"><summary>How the amounts are computed</summary>
+<p>Who is eligible: a build that passed the screening sheet (Status "Passed to next round"), whose deployer address has a working latest realm on <b>{{.SourceNet}}</b>. One grant per address, topped up in steps of 50 GNOT.</p>
 <p>A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta (to pay) is what is still owed, rounded up to 50. Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>.</p>
 {{with .Snap}}<p>Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}).</p>{{end}}
 {{if .List}}<p>List sha256 <code>{{.List.Hash}}</code>, pinned in the script.</p>{{end}}
