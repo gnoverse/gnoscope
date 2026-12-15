@@ -1215,7 +1215,41 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 		}
 		return len(v.List.Builds)
 	},
+	// Display only: none of these feed the amounts, the CSV or the script.
+	"short":   grantsShortAddr,
+	"balance": grantsBalanceGnot,
+	"settled": func(rows []grantRow) int {
+		n := 0
+		for _, r := range rows {
+			if r.Delta <= 0 {
+				n++
+			}
+		}
+		return n
+	},
 }).Parse(grantsHTML))
+
+// grantsShortAddr shortens g1abcdefgh…wxyz to g1abcd…wxyz for the table; the
+// full address stays in the title, the copy target and the links.
+func grantsShortAddr(a string) string {
+	if len(a) <= 14 {
+		return a
+	}
+	return a[:6] + "…" + a[len(a)-4:]
+}
+
+// grantsBalanceGnot renders a bank balance ("1000000ugnot", possibly among
+// other coins) as GNOT; "" when it was not read or holds no ugnot.
+func grantsBalanceGnot(s string) string {
+	for _, c := range strings.Split(strings.Trim(s, `" `), ",") {
+		if n, ok := strings.CutSuffix(strings.TrimSpace(c), "ugnot"); ok {
+			if v, err := strconv.ParseInt(n, 10, 64); err == nil {
+				return gnotString(v)
+			}
+		}
+	}
+	return ""
+}
 
 const grantsHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1224,124 +1258,221 @@ const grantsHTML = `<!doctype html>
 {{if .Running}}<meta http-equiv="refresh" content="5">{{end}}
 <title>Gas grants · gnoscope</title>
 <style>
-body{font:14px/1.45 system-ui,sans-serif;margin:24px;color:#1b1b1b;background:#fafafa}
-h1{font-size:20px;margin:0 0 4px} .muted{color:#666} a{color:#0b5cad}
-table{border-collapse:collapse;width:100%;margin-top:12px;background:#fff}
-th,td{padding:4px 8px;border-bottom:1px solid #e3e3e3;text-align:left;vertical-align:top}
-th a{text-decoration:none;color:inherit} td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
-.tiles{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
-.tile{background:#fff;border:1px solid #e3e3e3;padding:8px 12px;min-width:120px}
-.tile b{display:block;font-size:18px}
-form{background:#fff;border:1px solid #e3e3e3;padding:12px;margin:12px 0}
-label{display:block;margin:6px 0 2px;font-weight:600}
-input,textarea{font:13px ui-monospace,monospace;width:100%;max-width:560px;box-sizing:border-box}
-pre{background:#111;color:#eee;padding:12px;overflow:auto;max-height:480px;font-size:12px}
-.err{color:#a40000} .banner{border:2px solid #a40000;background:#fff3f3;padding:8px 12px;margin:12px 0}
-small.p{display:block;color:#666;font:12px ui-monospace,monospace}
-@media (prefers-color-scheme:dark){body{background:#151515;color:#ddd}table,.tile,form{background:#1d1d1d;border-color:#333}th,td{border-color:#333}a{color:#7ab7ff}.muted,small.p{color:#999}}
+:root{--bg:#0a0a0a;--bg2:#141414;--bg3:#1e1e1e;--fg:#e0e0e0;--fg2:#888;--accent:#4ecdc4;--green:#51cf66;--red:#ff6b6b;--amber:#ffd93d;--border:#2a2a2a;--mono:'SF Mono','Cascadia Code','Fira Code',monospace;color-scheme:dark}
+@media (prefers-color-scheme:light){:root{--bg:#f6f6f4;--bg2:#fff;--bg3:#efefec;--fg:#1b1b1b;--fg2:#6b6b6b;--accent:#0e7f78;--green:#2b8a3e;--red:#c92a2a;--amber:#9a6b00;--border:#e0e0dc;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 var(--mono);background:var(--bg);color:var(--fg);overflow-wrap:anywhere}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+.gt{max-width:1240px;margin:0 auto;padding:28px 20px 64px;display:flex;flex-direction:column;gap:22px}
+h1{font-size:22px;font-weight:600;margin:0} h2{font-size:16px;font-weight:600;margin:0} h3{font-size:14px;font-weight:600;margin:20px 0 4px}
+p{margin:0}
+.lede{margin-top:8px;max-width:78ch} .sub{margin-top:8px;font-size:12px;color:var(--fg2)} .muted{color:var(--fg2)}
+.sub .btn{margin-left:6px}
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:18px;min-width:0}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+.cap{font-size:11px;color:var(--fg2);text-transform:uppercase;letter-spacing:.06em}
+.big{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:4px;line-height:1.2}
+.big small{font-size:13px;font-weight:400;color:var(--fg2)}
+.note{font-size:12px;color:var(--fg2);margin-top:4px}
+.card.hl{border-color:var(--accent)} .card.hl .big{color:var(--accent)}
+.card.warn{border-color:var(--amber)} .card.warn .big{color:var(--amber)}
+.step{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.step .no{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);border:1px solid var(--accent);border-radius:999px;padding:1px 9px;white-space:nowrap}
+.field{display:flex;flex-direction:column;gap:4px;margin-top:16px;max-width:640px}
+.field label,.field .lbl{font-weight:600}
+.help{font-size:12px;color:var(--fg2)}
+input,textarea,select{font:13px var(--mono);color:var(--fg);background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:7px 9px;width:100%;max-width:640px}
+input[type=file]{padding:6px}
+input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible,.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.btn,button{font:13px var(--mono);border-radius:6px;padding:7px 14px;cursor:pointer;border:1px solid var(--accent);background:var(--accent);color:var(--bg);display:inline-block;text-decoration:none}
+.btn:hover,button:hover{text-decoration:none;filter:brightness(1.1)}
+.btn.quiet,button.quiet{background:transparent;color:var(--fg2);border-color:var(--border);padding:3px 10px;font-size:12px}
+.btn.quiet:hover,button.quiet:hover{color:var(--fg);border-color:var(--fg2)}
+.actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px}
+details > summary{cursor:pointer}
+details.adv{margin-top:16px} details.adv > summary{color:var(--fg2)}
+.alert{border:1px solid var(--red);border-left-width:4px;border-radius:8px;background:var(--bg2);padding:12px 16px}
+.alert.info{border-color:var(--border);border-left-color:var(--fg2)}
+.err{color:var(--red)}
+.pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:400;border:1px solid var(--border);color:var(--fg2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.pill.ok{color:var(--green);border-color:var(--green)} .pill.warn{color:var(--amber);border-color:var(--amber)} .pill.pay{color:var(--accent);border-color:var(--accent);font-weight:600} .pill.bad{color:var(--red);border-color:var(--red)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.chips span{border:1px solid var(--border);border-radius:6px;padding:4px 10px;font-size:12px;color:var(--fg2)}
+.chips b{color:var(--fg);margin-left:6px;font-variant-numeric:tabular-nums}
+.tools{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:10px;font-size:12px;color:var(--fg2)}
+.tools input[type=number]{width:96px;padding:4px 8px}
+.wrap{overflow:auto;max-height:70vh;margin-top:10px;border:1px solid var(--border);border-radius:6px}
+.wrap.short{max-height:420px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.wrap table{min-width:720px}
+th{position:sticky;top:0;z-index:1;background:var(--bg3);text-align:left;font-size:11px;font-weight:600;color:var(--fg2);text-transform:uppercase;letter-spacing:.05em;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+th a{color:inherit}
+td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+tbody tr:hover td{background:var(--bg3)}
+td.n,th.n{text-align:right;white-space:nowrap}
+.warnbox{border-color:var(--amber)} .warnbox th{color:var(--amber)}
+.addr{white-space:nowrap} .links{display:block;font-size:11px;color:var(--fg2);white-space:nowrap}
+.build{display:block;font-size:12px;font-weight:600}
+td details summary{color:var(--fg2);font-size:12px;white-space:nowrap}
+ul.paths{list-style:none;margin:6px 0 0;padding:0;font-size:12px;color:var(--fg2)} ul.paths li{padding:1px 0;white-space:nowrap}
+small.p{display:block;font-size:12px;color:var(--fg2)}
+#showall{position:absolute;opacity:0;width:1px;height:1px}
+#showall:not(:checked) ~ .wrap tr.settled{display:none}
+#showall:checked ~ .wrap tr.onlysettled{display:none}
+.toggle{cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.toggle .sw{width:28px;height:16px;border-radius:999px;border:1px solid var(--border);background:var(--bg);position:relative;flex:none}
+.toggle .sw::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:var(--fg2);transition:left .12s}
+#showall:checked ~ .tools .sw{border-color:var(--accent)} #showall:checked ~ .tools .sw::after{left:14px;background:var(--accent)}
+#showall:focus-visible ~ .tools .toggle{outline:2px solid var(--accent);outline-offset:2px}
+.fund{display:flex;flex-wrap:wrap;gap:12px 32px;align-items:flex-start;margin-top:14px}
+.fund > div{min-width:0}
+.fund .big{font-size:34px;color:var(--accent)}
+.fund code{display:block;font-size:14px;margin-top:8px;word-break:break-all}
+pre{margin:12px 0 0;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px;overflow:auto;max-height:480px;font:12px/1.5 var(--mono);overflow-wrap:normal}
+.copy{display:none} .js .copy{display:inline-block}
+.js [data-copy]{cursor:copy} .copied::after{content:" ✓ copied";color:var(--green)}
+.rules{color:var(--fg2);max-width:90ch;font-size:12px} .rules summary{color:var(--fg);font-size:14px} .rules p{margin-top:8px}
+@media (max-width:600px){.gt{padding:18px 12px 48px;gap:16px}.card{padding:14px}.big{font-size:22px}.fund .big{font-size:28px}}
 </style></head><body>
-<h1>Gnome Tavern gas grants: next batch</h1>
-<p class="muted">Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>. A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta is what is still owed, rounded up to 50.</p>
-{{if .Running}}<p>Measuring… {{.Done}} of {{.Total}} probes ({{pct .Done .Total}}%). This page refreshes itself.</p>{{end}}
-{{if .Err}}<p class="err">Last measurement failed: {{.Err}}</p>{{end}}
-{{with .Snap}}<p class="muted">Measured {{.At.UTC.Format "2006-01-02 15:04 UTC"}} in {{secs .Took}}, {{.Probes}} RPC probes, {{.LatestPackages}} latest of {{.AllPackages}} packages. Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}). <a href="?refresh=1" rel="nofollow">Measure again</a></p>{{end}}
-{{if .RefreshNote}}<p class="muted">{{.RefreshNote}}</p>{{end}}
-{{if .Snap}}<p class="muted">{{.PayNet}} send index at height {{.IndexedHeight}}, chain head {{if .ChainHead}}{{.ChainHead}}{{else}}unknown{{end}}.</p>{{end}}
-{{if .IndexStale}}<div class="banner err" role="alert"><b>Send index stale: no script.</b> {{.IndexStale}}. Received amounts would be read too low and paid again. Reload once the index has caught up.</div>{{end}}
+<main class="gt">
+<header>
+<h1>Gnome Tavern gas grants</h1>
+<p class="lede">Each builder on the list gets back, in GNOT on <b>{{.PayNet}}</b>, what publishing their working realms cost on <b>{{.SourceNet}}</b>: rounded up to the next 50 GNOT, and never less than 50.</p>
+{{with .Snap}}<p class="sub">Measured {{.At.UTC.Format "2006-01-02 15:04 UTC"}} in {{secs .Took}} · {{.Probes}} RPC probes · {{.LatestPackages}} latest of {{.AllPackages}} packages · {{$.PayNet}} send index at height {{$.IndexedHeight}}, chain head {{if $.ChainHead}}{{$.ChainHead}}{{else}}unknown{{end}}. <a class="btn quiet" href="?refresh=1" rel="nofollow">Measure again</a></p>{{end}}
+</header>
 
-{{if .List}}
-<h2>Eligibility list: mode {{.Mode}}</h2>
-<p class="muted">{{if .List.CSV}}Screening sheet: only rows with Status "Passed to next round" are read{{range $k, $n := .List.Status}}; {{$k}} {{$n}}{{end}}.{{else}}Plain lines of addresses and paths.{{end}} List sha256 <code>{{.List.Hash}}</code>, pinned in the script. {{if eq .Mode "new"}}Mode new pays the whole grant, only to addresses that received nothing yet.{{else}}Mode topup pays due minus received, rounded up to 50.{{end}}</p>
-<div class="tiles">
-<div class="tile">eligible builds<b>{{total .}}</b></div>
-<div class="tile">matched creators<b>{{.Matched}}</b></div>
-<div class="tile">already paid (batch 1)<b>{{.AlreadyPaid}}</b></div>
-<div class="tile">to pay now<b>{{.PositiveDeltas}}</b></div>
-<div class="tile">total, GNOT<b>{{num .TotalDelta}}</b></div>
-<div class="tile">with fees, GNOT<b>{{gnot .TotalWithFees}}</b></div>
-<div class="tile">unmatched<b>{{len .Unmatched}}</b></div>
-</div>
-{{end}}
-{{if .Snap}}
-<div class="tiles">
-<div class="tile">addresses<b>{{if .List}}{{len .Rows}}{{else}}{{len .Snap.Creators}}{{end}}</b></div>
-<div class="tile">cost, GNOT<b>{{gnot .TotalCost}}</b></div>
-<div class="tile">due, GNOT<b>{{num .TotalDue}}</b></div>
-<div class="tile">received, GNOT<b>{{gnot .TotalReceived}}</b></div>
-<div class="tile">delta, GNOT<b>{{num .TotalDelta}}</b></div>
-<div class="tile">positive deltas<b>{{.PositiveDeltas}}</b></div>
-</div>
-{{end}}
-
-<form id="gf" method="post" action="" enctype="multipart/form-data">
-<input type="hidden" name="sort" value="{{.Sort}}">{{if .Desc}}<input type="hidden" name="desc" value="1">{{end}}
-<label for="list">Eligibility list (batch 2): the screening sheet's CSV export, or plain lines of addresses and gno.land/r or gno.land/p paths. Empty: every creator. At most 2 MB, 5,000 rows; never logged or cached.</label>
-<textarea id="list" name="list" rows="6" spellcheck="false">{{.ListText}}</textarea>
-<label for="listfile">or upload the CSV (replaces the text above)</label>
-<input id="listfile" name="listfile" type="file" accept=".csv,.txt,text/csv,text/plain">
-<label for="mode">Mode</label>
-<select id="mode" name="mode"><option value="new"{{if eq .Mode "new"}} selected{{end}}>new: only addresses that received nothing yet, whole grant</option><option value="topup"{{if eq .Mode "topup"}} selected{{end}}>topup: due minus received, rounded up to 50</option></select>
-<label for="min">Show rows with a delta of at least (GNOT)</label>
-<input id="min" name="min" type="number" step="50" value="{{.Min}}">
-<label for="from">Sending gnokey address (signs the batch on {{.PayNet}})</label>
-<input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
-<label for="funder">Funded from (informational, in the script header)</label>
-<input id="funder" name="funder" value="{{.Funder}}">
-<label for="senders">Grant senders: sends from these to an address count as received (the sending address is added, and any send in a transaction with memo "Gnome Tavern gas grant" counts whoever signed it)</label>
-<textarea id="senders" name="senders" rows="3">{{.SendersText}}</textarea>
-<p><button type="submit">Update</button></p>
-{{range .FormErrors}}<p class="err">{{.}}</p>{{end}}
-</form>
-
+{{if .Running}}<div class="alert info" role="status">Measuring… {{.Done}} of {{.Total}} probes ({{pct .Done .Total}}%). This page refreshes itself.</div>{{end}}
+{{if .Err}}<div class="alert" role="alert"><span class="err">Last measurement failed:</span> {{.Err}}</div>{{end}}
+{{if .RefreshNote}}<div class="alert info">{{.RefreshNote}}</div>{{end}}
+{{if .IndexStale}}<div class="alert" role="alert"><b class="err">Send index stale: no script.</b> {{.IndexStale}}. Received amounts would be read too low and paid again. Reload once the index has caught up.</div>{{end}}
 {{if .Incomplete}}
-<div class="banner err" role="alert"><b>Incomplete measurement: {{len .Incomplete}} probes failed transiently</b> (rate limit, 5xx or timeout) after retries. Rows marked incomplete are lower bounds, and no script is generated from them. <a href="?refresh=1" rel="nofollow">Measure again</a>
+<div class="alert" role="alert"><b class="err">Incomplete measurement: {{len .Incomplete}} probes failed transiently</b> (rate limit, 5xx or timeout) after retries. Rows marked incomplete are lower bounds, and no script is generated from them. <a href="?refresh=1" rel="nofollow">Measure again</a>
 <details><summary>failed probes</summary>{{range .Incomplete}}<small class="p">{{.}}</small>{{end}}</details></div>
 {{end}}
 
-{{if .Incomplete}}{{if .Snap}}<p class="err">Script withheld until the measurement is complete.</p>{{end}}
-{{else if .IndexStale}}<p class="err">Script withheld until the {{.PayNet}} send index is current.</p>
-{{else if .SeqMismatch}}<div class="banner err" role="alert"><b>Sending address out of step: no script.</b> {{if .HaveSeq}}Sequence {{.FromSeq}}, {{.FromSent}} transactions indexed. {{end}}{{.SeqMismatch}}. If a batch was just sent, rerun that script file, or reload once the index has caught up.</div>
-{{else if .Script}}
-<p><b>Send {{.FundGnot}} GNOT to {{.From}}</b>, then run: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, {{.Txs}} transactions, mode {{.Mode}}. {{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a href="?{{.Query}}&format=sh" rel="nofollow">Download script</a> · <a href="?{{.Query}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}}</p>
-<pre>{{.Script}}</pre>
-{{else if .Snap}}<p class="muted">Fill in the sending gnokey address to get the script for every positive delta.</p>{{end}}
+{{if .Snap}}
+<section class="kpis" aria-label="Summary">
+<div class="card"><div class="cap">Eligible addresses</div><div class="big">{{len .PayRows}}</div><div class="note">{{if .List}}named by the sheet, with a working realm{{else}}every deployer with a working realm (no sheet loaded){{end}}</div></div>
+<div class="card"><div class="cap">Total due</div><div class="big">{{num .TotalDue}} <small>GNOT</small></div><div class="note">measured cost {{gnot .TotalCost}} GNOT</div></div>
+<div class="card"><div class="cap">Already received</div><div class="big">{{gnot .TotalReceived}} <small>GNOT</small></div><div class="note">{{if .List}}{{.AlreadyPaid}} addresses paid before{{else}}from the grant senders{{end}}</div></div>
+<div class="card hl"><div class="cap">To send now</div><div class="big">{{num .TotalDelta}} <small>GNOT</small></div><div class="note">{{.PositiveDeltas}} payments{{if .TotalWithFees}}, {{gnot .TotalWithFees}} GNOT with fees{{end}} · mode {{.Mode}}</div></div>
+<div class="card{{if .Unmatched}} warn{{end}}"><div class="cap">Unmatched rows</div><div class="big">{{if .List}}{{len .Unmatched}}{{else}}<span class="muted">–</span>{{end}}</div><div class="note">{{if .List}}{{if .Unmatched}}sheet rows naming no deployer: not paid{{else}}every sheet row matched{{end}}{{else}}load the sheet in step 1{{end}}</div></div>
+</section>
+{{end}}
 
-{{if .List}}{{if .Unmatched}}
-<h2>Unmatched: {{len .Unmatched}} eligible builds name no {{.SourceNet}} deployer</h2>
-<p class="muted">None of their paths is a published package and none of their addresses deployed one. They are not paid until the sheet is fixed.</p>
-<table><thead><tr><th>row</th><th>build</th><th>DoraHacks</th><th>paths found</th><th>addresses found</th></tr></thead><tbody>
-{{range .Unmatched}}<tr><td>{{.Row}}</td><td>{{.Name}}</td><td>{{if isURL .Page}}<a href="{{.Page}}" rel="noopener noreferrer">{{.Page}}</a>{{else}}{{.Page}}{{end}}</td>
+<section class="card" aria-labelledby="s1">
+<div class="step"><span class="no">Step 1</span><h2 id="s1">Load the screening sheet and pick the mode</h2></div>
+<form id="gf" method="post" action="" enctype="multipart/form-data">
+<input type="hidden" name="sort" value="{{.Sort}}">{{if .Desc}}<input type="hidden" name="desc" value="1">{{end}}
+<div class="field"><label for="listfile">Screening sheet (CSV)</label>
+<input id="listfile" name="listfile" type="file" accept=".csv,.txt,text/csv,text/plain">
+<span class="help">Export the sheet as CSV and pick the file. Only rows with Status "Passed to next round" count. Replaces the pasted text below. At most 2 MB, 5,000 rows; never logged or cached.</span></div>
+<details class="field"{{if .ListText}} open{{end}}><summary class="lbl">…or paste it{{if .ListText}} (a list is loaded){{end}}</summary>
+<label for="list" class="help">The sheet's CSV, or plain lines of addresses and gno.land/r or gno.land/p paths. Empty: every creator.</label>
+<textarea id="list" name="list" rows="6" spellcheck="false">{{.ListText}}</textarea></details>
+<div class="field"><label for="mode">Mode</label>
+<select id="mode" name="mode"><option value="new"{{if eq .Mode "new"}} selected{{end}}>new: only addresses that received nothing yet, whole grant</option><option value="topup"{{if eq .Mode "topup"}} selected{{end}}>topup: due minus received, rounded up to 50</option></select>
+<span class="help">topup also pays earlier recipients what they are still owed; new pays only addresses that never received a grant.</span></div>
+<div class="field"><label for="from">Sending gnokey address</label>
+<input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
+<span class="help">The key that signs the batch on {{.PayNet}}. Needed for steps 3 and 4.</span></div>
+<details class="adv"><summary>Advanced: funder and grant senders</summary>
+<div class="field"><label for="funder">Funded from</label>
+<input id="funder" name="funder" value="{{.Funder}}">
+<span class="help">Informational, written in the script header.</span></div>
+<div class="field"><label for="senders">Grant senders</label>
+<textarea id="senders" name="senders" rows="3">{{.SendersText}}</textarea>
+<span class="help">Sends from these to an address count as received. The sending address is added, and any send in a transaction with memo "Gnome Tavern gas grant" counts whoever signed it.</span></div>
+</details>
+<div class="actions"><button type="submit">Update</button></div>
+{{range .FormErrors}}<p class="err" style="margin-top:8px">{{.}}</p>{{end}}
+</form>
+</section>
+{{if .Snap}}
+<section class="card" aria-labelledby="s2">
+<div class="step"><span class="no">Step 2</span><h2 id="s2">Review who gets what</h2></div>
+{{if .List}}
+<h3>Eligibility list: mode {{.Mode}}</h3>
+<p class="sub">{{if .List.CSV}}Screening sheet: only rows with Status "Passed to next round" are read{{range $k, $n := .List.Status}}; {{$k}} {{$n}}{{end}}.{{else}}Plain lines of addresses and paths.{{end}} {{if eq .Mode "new"}}Mode new pays the whole grant, only to addresses that received nothing yet.{{else}}Mode topup pays due minus received, rounded up to 50.{{end}}</p>
+<div class="chips"><span>eligible builds<b>{{total .}}</b></span><span>matched creators<b>{{.Matched}}</b></span><span>already paid (batch 1)<b>{{.AlreadyPaid}}</b></span><span>to pay now<b>{{.PositiveDeltas}}</b></span><span>total, GNOT<b>{{num .TotalDelta}}</b></span><span>with fees, GNOT<b>{{gnot .TotalWithFees}}</b></span><span>unmatched<b>{{len .Unmatched}}</b></span></div>
+{{if .Unmatched}}
+<h3><span class="pill warn">not paid</span> Unmatched: {{len .Unmatched}} eligible builds name no {{.SourceNet}} deployer</h3>
+<p class="sub">None of their paths is a published package and none of their addresses deployed one. They are not paid until the sheet is fixed.</p>
+<div class="wrap short warnbox"><table><thead><tr><th class="n">row</th><th>build</th><th>DoraHacks</th><th>paths found</th><th>addresses found</th></tr></thead><tbody>
+{{range .Unmatched}}<tr><td class="n">{{.Row}}</td><td>{{.Name}}</td><td>{{if isURL .Page}}<a href="{{.Page}}" rel="noopener noreferrer">{{.Page}}</a>{{else}}{{.Page}}{{end}}</td>
 <td>{{range .Paths}}<small class="p">{{.}}</small>{{else}}<span class="muted">none</span>{{end}}</td>
 <td>{{range .Addrs}}<small class="p">{{.}}</small>{{end}}{{range .BadAddrs}}<small class="p err">{{.}} (bad checksum)</small>{{end}}</td></tr>
-{{end}}</tbody></table>
+{{end}}</tbody></table></div>
 {{end}}{{if .NoWorking}}
-<h2>Matched, nothing due: {{len .NoWorking}} deployers without a working latest realm</h2>
-<table><thead><tr><th>address</th><th>builds</th><th class="n">received</th></tr></thead><tbody>
-{{range .NoWorking}}<tr><td>{{.Addr}}</td><td>{{range .Builds}}<small class="p">{{.}}</small>{{end}}</td><td class="n">{{gnot .Received}}</td></tr>{{end}}
-</tbody></table>
+<h3><span class="pill">nothing due</span> Matched, nothing due: {{len .NoWorking}} deployers without a working latest realm</h3>
+<div class="wrap short"><table><thead><tr><th>address</th><th>builds</th><th class="n">received</th></tr></thead><tbody>
+{{range .NoWorking}}<tr><td><span class="addr" title="{{.Addr}}" data-copy="{{.Addr}}">{{short .Addr}}</span></td><td>{{range .Builds}}<small class="p">{{.}}</small>{{end}}</td><td class="n">{{gnot .Received}}</td></tr>{{end}}
+</tbody></table></div>
 {{end}}{{end}}
-
-{{if .Snap}}
-<table>
+{{$settled := settled .Rows}}
+<h3>Payouts</h3>
+<input type="checkbox" id="showall" aria-label="also show the rows with nothing to pay">
+<div class="tools">
+<label for="min">Only rows paying at least</label> <input id="min" name="min" type="number" step="50" value="{{.Min}}" form="gf"> GNOT <button class="quiet" form="gf" type="submit">Apply</button>
+{{if $settled}}<label class="toggle" for="showall"><span class="sw"></span>also show the {{$settled}} rows with nothing to pay</label>{{end}}
+</div>
+<div class="wrap"><table>
 <thead><tr>
 <th><a href="{{sortLink . "addr"}}">address{{arrow . "addr"}}</a></th>
 <th><a href="{{sortLink . "realms"}}">packages{{arrow . "realms"}}</a></th>
 <th class="n"><a href="{{sortLink . "cost"}}">cost, GNOT{{arrow . "cost"}}</a></th>
 <th class="n"><a href="{{sortLink . "due"}}">due{{arrow . "due"}}</a></th>
 <th class="n"><a href="{{sortLink . "received"}}">received{{arrow . "received"}}</a></th>
-<th class="n"><a href="{{sortLink . "delta"}}">delta{{arrow . "delta"}}</a></th>
-<th>mainnet balance</th>
+<th class="n"><a href="{{sortLink . "delta"}}">to pay{{arrow . "delta"}}</a></th>
+<th class="n">{{.PayNet}} balance</th>
 </tr></thead><tbody>
-{{range .Rows}}<tr>
-<td><a href="/address/{{.Addr}}?network={{$.SourceNet}}">{{.Addr}}</a><br><a class="muted" href="/address/{{.Addr}}?network={{$.PayNet}}">on {{$.PayNet}}</a></td>
-<td>{{range .Builds}}<b>{{.}}</b><br>{{end}}{{len .Realms}}{{range .Realms}}<small class="p">{{.}}</small>{{end}}{{if .Incomplete}}<b class="err">incomplete</b>{{range .Incomplete}}<small class="p err">{{.}} (not measured)</small>{{end}}{{end}}</td>
+{{range .Rows}}<tr{{if le .Delta 0}} class="settled"{{end}}>
+<td>{{range .Builds}}<span class="build">{{.}}</span>{{end}}<span class="addr" title="{{.Addr}}" data-copy="{{.Addr}}">{{short .Addr}}</span><span class="links"><a href="/address/{{.Addr}}?network={{$.SourceNet}}">{{$.SourceNet}}</a> · <a href="/address/{{.Addr}}?network={{$.PayNet}}">{{$.PayNet}}</a></span></td>
+<td><details><summary>{{len .Realms}} package{{if ne (len .Realms) 1}}s{{end}}</summary><ul class="paths">{{range .Realms}}<li>{{.}}</li>{{end}}</ul></details>{{if .Incomplete}}<span class="pill bad">incomplete</span>{{range .Incomplete}}<small class="p err">{{.}} (not measured)</small>{{end}}{{end}}</td>
 <td class="n">{{gnot .CostUgnot}}</td>
 <td class="n">{{num .Due}}</td>
-<td class="n">{{gnot .Received}}</td>
-<td class="n"><b>{{num .Delta}}</b></td>
-<td>{{if .Balance}}{{.Balance}}{{else}}<span class="muted">unknown</span>{{end}}</td>
+<td class="n">{{if .Received}}{{gnot .Received}}{{else}}<span class="muted">0</span>{{end}}</td>
+<td class="n">{{if gt .Delta 0}}<span class="pill pay">{{num .Delta}}</span>{{else}}<span class="pill ok">paid</span>{{end}}</td>
+<td class="n">{{with balance .Balance}}{{.}}{{else}}<span class="muted" title="not read">–</span>{{end}}</td>
 </tr>{{else}}<tr><td colspan="7" class="muted">No address matches.</td></tr>{{end}}
-</tbody></table>
+{{if and .Rows (eq $settled (len .Rows))}}<tr class="onlysettled"><td colspan="7" class="muted">Nothing to pay in this view: every row is already paid.</td></tr>{{end}}
+</tbody></table></div>
+</section>
+
+<section class="card" aria-labelledby="s3">
+<div class="step"><span class="no">Step 3</span><h2 id="s3">Fund the sending key</h2></div>
+{{if .Incomplete}}<p class="err" style="margin-top:10px">Script withheld until the measurement is complete.</p>
+{{else if .IndexStale}}<p class="err" style="margin-top:10px">Script withheld until the {{.PayNet}} send index is current.</p>
+{{else if .SeqMismatch}}<div class="alert" role="alert" style="margin-top:10px"><b class="err">Sending address out of step: no script.</b> {{if .HaveSeq}}Sequence {{.FromSeq}}, {{.FromSent}} transactions indexed. {{end}}{{.SeqMismatch}}. If a batch was just sent, rerun that script file, or reload once the index has caught up.</div>
+{{else if .Script}}
+<div class="fund">
+<div><div class="cap">Amount</div><div class="big">{{.FundGnot}} <small>GNOT</small></div><button type="button" class="quiet copy" data-copy="{{.FundGnot}}">Copy amount</button></div>
+<div><div class="cap">To the sending key</div><code>{{.From}}</code><button type="button" class="quiet copy" data-copy="{{.From}}" style="margin-top:6px">Copy address</button></div>
+</div>
+<p class="sub" style="margin-top:12px">Send {{.FundGnot}} GNOT to {{.From}}: {{.PositiveDeltas}} payments, {{num .TotalDelta}} GNOT, plus fees for {{.Txs}} transactions, mode {{.Mode}}.</p>
+{{else}}<p class="muted" style="margin-top:10px">Fill in the sending gnokey address in step 1 to get the amount and the script for every payment.</p>{{end}}
+</section>
+
+<section class="card" aria-labelledby="s4">
+<div class="step"><span class="no">Step 4</span><h2 id="s4">Download and run the script</h2></div>
+{{if and .Script (not .Incomplete) (not .IndexStale) (not .SeqMismatch)}}
+<p class="sub">Run it with KEY set to the gnokey key name of {{.From}}. It checks the chain before it signs.</p>
+<div class="actions">{{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button class="quiet" form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a class="btn" href="?{{.Query}}&format=sh" rel="nofollow">Download script</a> <a class="btn quiet" href="?{{.Query}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}} <button type="button" class="quiet copy" data-copy="#script">Copy script</button></div>
+<pre id="script">{{.Script}}</pre>
+{{else}}<p class="muted" style="margin-top:10px">The script appears here once step 3 shows an amount.</p>{{end}}
+</section>
 {{end}}
+
+<details class="rules"><summary>How the amounts are computed</summary>
+<p>A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta (to pay) is what is still owed, rounded up to 50. Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>.</p>
+{{with .Snap}}<p>Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}).</p>{{end}}
+{{if .List}}<p>List sha256 <code>{{.List.Hash}}</code>, pinned in the script.</p>{{end}}
+<p>No script is offered while the measurement is incomplete, the {{.PayNet}} send index lags, or the sending key signed something the index has not seen.</p>
+</details>
+</main>
+<script>
+document.documentElement.className+=" js";
+document.addEventListener("click",function(e){var t=e.target.closest&&e.target.closest("[data-copy]");if(!t||!navigator.clipboard)return;var s=t.getAttribute("data-copy");if(s.charAt(0)==="#"){var el=document.querySelector(s);s=el?el.textContent:""}navigator.clipboard.writeText(s).then(function(){t.classList.add("copied");setTimeout(function(){t.classList.remove("copied")},1400)})});
+</script>
 </body></html>
 `
