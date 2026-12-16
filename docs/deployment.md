@@ -636,7 +636,7 @@ Each is optional, and with none set the page behaves as it always has.
 |---|---|
 | `GNOSCOPE_GRANTS_SHEET_URL` | the review sheet, a `https://docs.google.com/spreadsheets/d/<id>/…` URL, edit (`…/edit#gid=N`) or export (`…/export?format=csv&gid=N`) form; `gid` defaults to 0. The page fetches `…/export?format=csv&gid=N` server side: https and docs.google.com only (redirects to docs.google.com or a `*.googleusercontent.com` host, where Google serves the export), 20 s timeout, 8 MB cap, `text/csv` only. Cached 5 minutes, one fetch in flight; a failed refresh keeps the last good copy and the page says so. "Reload sheet" forces a refetch at most once per 30 s. With no list posted, the fetched sheet is the list; an upload or paste still overrides it. No copy at all: no script and no CSV, never a fallback to every creator. Any other value is logged as ignored (never the URL) |
 | `GNOSCOPE_GRANTS_FROM` | the default sending gnokey address, pre-filled when the request names no `from`. Not a valid g1 address: ignored |
-| `GNOSCOPE_GRANTS_MODE` | the default mode, `new` or `topup`, used when the request names no `mode`. Unset: `topup`, as before. Anything else: ignored |
+| `GNOSCOPE_GRANTS_MODE` | the default mode, `new` or `topup`, used when the request names no `mode`. Unset: `topup`, as before. Anything else: ignored. Leave it unset: the page offers the mode only under "Advanced", and in mode `new` it opens that disclosure and shows a red banner with the top-ups the batch skips |
 
 The sheet is "anyone with the link can view": its URL is the secret. It lives
 in a systemd drop-in, never in this repository, never on the page, never in a

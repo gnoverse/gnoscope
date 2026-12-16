@@ -109,3 +109,51 @@ func TestGrantsDisplayHelpers(t *testing.T) {
 		}
 	}
 }
+
+// Batch 2 (2026-12-16) was downloaded in mode new by mistake: the mode select
+// sat in the main form. It now lives in the advanced disclosure, topup first
+// and selected by default, and mode new says what it leaves out.
+func TestGrantsModeTucked(t *testing.T) {
+	a, list := grantsListSetup(t)
+	advRe := regexp.MustCompile(`(?s)<details class="adv"[^>]*>(.*?)</details>`)
+	for _, tc := range []struct {
+		name, mode string
+		open, warn bool
+	}{
+		{"default", "", false, false},
+		{"topup", "topup", false, false},
+		{"new", "new", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := map[string]string{"from": grantFrom, "list": list}
+			if tc.mode != "" {
+				fields["mode"] = tc.mode
+			}
+			page := grantsPost(t, a, fields, "").Body.String()
+			adv := advRe.FindStringSubmatch(page)
+			if adv == nil || !strings.Contains(adv[1], `name="mode"`) {
+				t.Fatal("the mode select is not inside the advanced disclosure")
+			}
+			if n := strings.Count(page, `name="mode"`); n != 1 {
+				t.Errorf("%d mode fields, want 1", n)
+			}
+			if got := strings.Contains(page, `<details class="adv" open>`); got != tc.open {
+				t.Errorf("advanced open = %v, want %v", got, tc.open)
+			}
+			want := `<option value="topup" selected>`
+			if tc.mode == "new" {
+				want = `<option value="new" selected>`
+			}
+			if !strings.Contains(page, want) {
+				t.Errorf("page lacks %q", want)
+			}
+			if got := strings.Contains(page, "Mode new: top-ups are skipped."); got != tc.warn {
+				t.Errorf("mode new warning = %v, want %v", got, tc.warn)
+			}
+			// grantA is due 100 and got 50 in batch 1: mode new leaves its 50 out.
+			if tc.warn && !strings.Contains(page, "1 address paid before is still owed 50 GNOT") {
+				t.Error("the warning does not count the skipped top-up")
+			}
+		})
+	}
+}

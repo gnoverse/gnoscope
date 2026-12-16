@@ -746,10 +746,16 @@ type grantsView struct {
 	// eligibility list (nil: none, every creator), ListText its input, echoed
 	// back so the next submit carries it. Blocked, non-empty, withholds the
 	// script and the CSV (a list that did not parse, a bad mode).
-	Mode     string
-	List     *grants.List
-	ListText string
-	Blocked  string
+	Mode string
+	// SkippedTopups: in mode new, the addresses still owed a top-up that the
+	// mode leaves out, and what they are owed in GNOT. TopupQuery: this
+	// page's query in mode topup.
+	SkippedTopups    int
+	SkippedTopupGnot int64
+	TopupQuery       string
+	List             *grants.List
+	ListText         string
+	Blocked          string
 	// With a list: Matched creators it names, AlreadyPaid of them with
 	// something received, Unmatched builds naming no testnet deployer,
 	// NoWorking matched creators with no working latest realm (nothing due).
@@ -1105,6 +1111,10 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 			// One payment per address: anything already received rules it out.
 			for i := range all {
 				if all[i].Received > 0 {
+					if all[i].Delta > 0 {
+						v.SkippedTopups++
+						v.SkippedTopupGnot += all[i].Delta
+					}
 					all[i].Delta = 0
 				}
 			}
@@ -1242,6 +1252,8 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		keep.Set("mode", v.Mode)
 	}
 	v.Query = keep.Encode()
+	keep.Set("mode", grants.ModeTopup)
+	v.TopupQuery = keep.Encode()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -1446,6 +1458,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <details><summary>failed probes</summary>{{range .Incomplete}}<small class="p">{{.}}</small>{{end}}</details></div>
 {{end}}
 
+{{if eq .Mode "new"}}<div class="alert" role="alert"><b class="err">Mode new: top-ups are skipped.</b> {{if .SkippedTopups}}{{if eq .SkippedTopups 1}}1 address paid before is{{else}}{{.SkippedTopups}} addresses paid before are{{end}} still owed {{num .SkippedTopupGnot}} GNOT and get nothing in this batch. {{end}}The usual mode is topup, which also pays every first grant. <a href="?{{.TopupQuery}}">Switch to topup</a>{{if listed .}} (then load the list again){{end}}.</div>{{end}}
 {{if .Snap}}
 <section class="kpis" aria-label="Summary">
 <div class="card"><div class="cap">Eligible addresses</div><div class="big">{{len .PayRows}}</div><div class="note">{{if .List}}named by the sheet, with a working realm{{else}}every deployer with a working realm (no sheet loaded){{end}}</div></div>
@@ -1475,7 +1488,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 {{end}}
 
 <section class="card" aria-labelledby="s1">
-<div class="step"><span class="no">Step 1</span><h2 id="s1">Load the screening sheet and pick the mode</h2></div>
+<div class="step"><span class="no">Step 1</span><h2 id="s1">Load the screening sheet</h2></div>
 {{with .Sheet}}{{with .Copy}}<p class="sub" role="status">Loaded from the review sheet, fetched {{.At.UTC.Format "15:04"}} UTC, {{$.SheetRows}} rows, {{$.SheetPassed}} passed. <a class="btn quiet" href="?{{if $.Query}}{{$.Query}}&{{end}}reload=1" rel="nofollow">Reload sheet</a></p>{{end}}
 {{if .Err}}<div class="alert" role="alert" style="margin-top:10px"><b class="err">Review sheet fetch failed{{if .Copy}}, showing the last good copy{{end}}.</b> {{.ErrAt.UTC.Format "15:04"}} UTC: {{.Err}}.{{if .Copy}} The rows below are from the copy fetched {{.Copy.At.UTC.Format "15:04"}} UTC.{{else}} Upload the sheet's CSV export below.{{end}}</div>{{end}}
 {{if .ReloadWait}}<p class="sub">The sheet reloads at most once every 30s; showing the copy above. Try again in {{secs .ReloadWait}}.</p>{{end}}
@@ -1488,13 +1501,13 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <details class="field"{{if .ListText}} open{{end}}><summary class="lbl">…or paste it{{if .ListText}} (a list is loaded){{end}}</summary>
 <label for="list" class="help">The sheet's CSV, or plain lines of addresses and gno.land/r or gno.land/p paths. Empty: every creator.</label>
 <textarea id="list" name="list" rows="6" spellcheck="false">{{.ListText}}</textarea></details>
-<div class="field"><label for="mode">Mode</label>
-<select id="mode" name="mode"><option value="new"{{if eq .Mode "new"}} selected{{end}}>new: only addresses that received nothing yet, whole grant</option><option value="topup"{{if eq .Mode "topup"}} selected{{end}}>topup: due minus received, rounded up to 50</option></select>
-<span class="help">topup also pays earlier recipients what they are still owed; new pays only addresses that never received a grant.</span></div>
 <div class="field"><label for="from">Sending gnokey address</label>
 <input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
 <span class="help">The key that signs the batch on {{.PayNet}}. Needed for steps 3 and 4.</span></div>
-<details class="adv"><summary>Advanced: funder and grant senders</summary>
+<details class="adv"{{if eq .Mode "new"}} open{{end}}><summary>Advanced: funder, grant senders and mode</summary>
+<div class="field"><label for="mode">Mode</label>
+<select id="mode" name="mode"><option value="topup"{{if eq .Mode "topup"}} selected{{end}}>topup (default): due minus received, rounded up to 50</option><option value="new"{{if eq .Mode "new"}} selected{{end}}>new: only addresses that received nothing yet, whole grant</option></select>
+<span class="help err">Leave it on topup. new skips every top-up: an address paid before gets nothing more, even when it is still owed.</span></div>
 <div class="field"><label for="funder">Funded from</label>
 <input id="funder" name="funder" value="{{.Funder}}">
 <span class="help">Informational, written in the script header.</span></div>
