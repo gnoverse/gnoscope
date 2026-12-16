@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Caps on an eligibility list.
@@ -49,6 +50,8 @@ type Build struct {
 	Addrs []string // bech32 g1 addresses outside any path
 	// BadAddrs: g1 strings that fail the bech32 checksum, never paid.
 	BadAddrs []string
+	// Submitted: the sheet's "Submitted (UTC)" cell, verbatim, CSV only.
+	Submitted string
 }
 
 // List is a parsed eligibility list.
@@ -58,8 +61,17 @@ type List struct {
 	// Status counts every data row by its Status cell, CSV only.
 	Status map[string]int
 	// Hash identifies the list: sha256 of the input with line endings
-	// normalised, hex. The script pins it.
+	// normalised, hex. The script pins it. With a cutoff it is
+	// CutoffHash(SourceHash, Cutoff) instead, so the pin covers the cutoff.
 	Hash string
+	// HasSubmitted: the sheet has a "Submitted (UTC)" column, CSV only.
+	HasSubmitted bool
+	// Cutoff, when set (SubmittedBefore), left out Excluded: passed builds
+	// submitted at or after it, or with no readable submission time.
+	// SourceHash is then the input's sha256.
+	Cutoff     time.Time
+	Excluded   []Build
+	SourceHash string
 }
 
 // sheet column names the parser reads.
@@ -70,6 +82,7 @@ const (
 	colDeploy = "Testnet deployment link"
 	colPath   = "Realm or package path"
 	colSite   = "Website or app"
+	colSubmit = "Submitted (UTC)"
 )
 
 // pathCols are the cells paths and addresses are taken from.
@@ -280,7 +293,7 @@ func (l *List) fromSheet(recs [][]string, hdr int) error {
 	col := map[string]int{}
 	for i, c := range recs[hdr] {
 		c = strings.TrimSpace(c)
-		for _, n := range []string{colBuild, colPage, colStatus, colDeploy, colPath, colSite} {
+		for _, n := range []string{colBuild, colPage, colStatus, colDeploy, colPath, colSite, colSubmit} {
 			if strings.EqualFold(c, n) {
 				if _, dup := col[n]; !dup {
 					col[n] = i
@@ -293,6 +306,7 @@ func (l *List) fromSheet(recs [][]string, hdr int) error {
 			return fmt.Errorf("the sheet header has neither %q nor %q", colDeploy, colPath)
 		}
 	}
+	_, l.HasSubmitted = col[colSubmit]
 	cell := func(rec []string, name string) string {
 		i, ok := col[name]
 		if !ok || i >= len(rec) {
@@ -315,7 +329,7 @@ func (l *List) fromSheet(recs [][]string, hdr int) error {
 		if st != StatusPassed {
 			continue
 		}
-		b := Build{Row: hdr + i + 2, Name: clip(cell(rec, colBuild), 200), Page: clip(cell(rec, colPage), 500)}
+		b := Build{Row: hdr + i + 2, Name: clip(cell(rec, colBuild), 200), Page: clip(cell(rec, colPage), 500), Submitted: clip(cell(rec, colSubmit), 40)}
 		cells := make([]string, 0, len(pathCols))
 		for _, c := range pathCols {
 			cells = append(cells, cell(rec, c))
@@ -323,6 +337,62 @@ func (l *List) fromSheet(recs [][]string, hdr int) error {
 		extract(&b, cells...)
 		l.Builds = append(l.Builds, b)
 	}
+	return nil
+}
+
+// submittedLayouts are the forms a "Submitted (UTC)" cell or a cutoff is
+// read in, all UTC: the sheet writes "2026-12-14 10:00", a browser's
+// datetime-local field "2026-12-14T10:00".
+var submittedLayouts = []string{
+	"2006-01-02 15:04",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04",
+	"2006-01-02T15:04:05",
+	time.RFC3339,
+	"2006-01-02",
+}
+
+// ParseUTC reads a sheet timestamp or a cutoff as UTC.
+func ParseUTC(s string) (time.Time, bool) {
+	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "UTC"))
+	for _, l := range submittedLayouts {
+		if t, err := time.Parse(l, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CutoffHash is the list hash with a cutoff: sha256 of the input's hash and
+// the cutoff, hex. A different cutoff is a different list.
+func CutoffHash(source string, cutoff time.Time) string {
+	sum := sha256.Sum256([]byte(source + "\nsubmitted before " + cutoff.UTC().Format(time.RFC3339) + "\n"))
+	return hex.EncodeToString(sum[:])
+}
+
+// SubmittedBefore keeps only the builds submitted before cutoff, by the
+// sheet's "Submitted (UTC)" column; a build whose cell is empty or
+// unreadable is left out too, since it cannot be shown to be before. It
+// needs the sheet with that column, and repins Hash.
+func (l *List) SubmittedBefore(cutoff time.Time) error {
+	if !l.CSV || !l.HasSubmitted {
+		return fmt.Errorf("a cutoff needs the screening sheet's %q column, and this list has none", colSubmit)
+	}
+	if !l.Cutoff.IsZero() {
+		return errors.New("the list already has a cutoff")
+	}
+	kept := l.Builds[:0:0]
+	for _, b := range l.Builds {
+		if t, ok := ParseUTC(b.Submitted); ok && t.Before(cutoff) {
+			kept = append(kept, b)
+		} else {
+			l.Excluded = append(l.Excluded, b)
+		}
+	}
+	l.Builds = kept
+	l.Cutoff = cutoff.UTC()
+	l.SourceHash = l.Hash
+	l.Hash = CutoffHash(l.SourceHash, l.Cutoff)
 	return nil
 }
 

@@ -242,7 +242,7 @@ func TestGrantsSheetMatchesUpload(t *testing.T) {
 	}
 	page := get("").Body.String()
 	for _, want := range []string{
-		"Loaded from the review sheet, fetched ", " UTC, 9 rows, 6 passed.", "reload=1", "Reload sheet",
+		"Sheet loaded at <b>", " UTC</b>: 9 rows, 6 passed.", "reload=1", "Reload sheet",
 		`value="` + grantFrom + `"`, `<option value="topup" selected`, "Eligibility list: mode topup",
 		`Who is eligible: a build that passed the screening sheet (Status "Passed to next round")`,
 	} {
@@ -280,7 +280,7 @@ func TestGrantsSheetMatchesUpload(t *testing.T) {
 	}
 
 	// An upload still overrides the sheet.
-	if p := grantsPost(t, a, map[string]string{"from": grantFrom}, "gno.land/r/dice/game\n").Body.String(); strings.Contains(p, "Loaded from the review sheet") || !strings.Contains(p, "overrides the review sheet") {
+	if p := grantsPost(t, a, map[string]string{"from": grantFrom}, "gno.land/r/dice/game\n").Body.String(); strings.Contains(p, "Sheet loaded at") || !strings.Contains(p, "overrides the review sheet") {
 		t.Error("an upload does not override the sheet")
 	}
 

@@ -636,7 +636,7 @@ Each is optional, and with none set the page behaves as it always has.
 |---|---|
 | `GNOSCOPE_GRANTS_SHEET_URL` | the review sheet, a `https://docs.google.com/spreadsheets/d/<id>/…` URL, edit (`…/edit#gid=N`) or export (`…/export?format=csv&gid=N`) form; `gid` defaults to 0. The page fetches `…/export?format=csv&gid=N` server side: https and docs.google.com only (redirects to docs.google.com or a `*.googleusercontent.com` host, where Google serves the export), 20 s timeout, 8 MB cap, `text/csv` only. Cached 5 minutes, one fetch in flight; a failed refresh keeps the last good copy and the page says so. "Reload sheet" forces a refetch at most once per 30 s. With no list posted, the fetched sheet is the list; an upload or paste still overrides it. No copy at all: no script and no CSV, never a fallback to every creator. Any other value is logged as ignored (never the URL) |
 | `GNOSCOPE_GRANTS_FROM` | the default sending gnokey address, pre-filled when the request names no `from`. Not a valid g1 address: ignored |
-| `GNOSCOPE_GRANTS_MODE` | the default mode, `new` or `topup`, used when the request names no `mode`. Unset: `topup`, as before. Anything else: ignored |
+| `GNOSCOPE_GRANTS_MODE` | the default mode, `new` or `topup`, used when the request names no `mode`. Unset: `topup`, as before. Anything else: ignored. Leave it unset: the page offers the mode only under "Advanced", and in mode `new` it opens that disclosure and shows a red banner with the top-ups the batch skips |
 
 The sheet is "anyone with the link can view": its URL is the secret. It lives
 in a systemd drop-in, never in this repository, never on the page, never in a
@@ -644,6 +644,20 @@ log line. A download of a sheet-loaded list is a GET carrying
 `list=sha:<sha256>`, the hash of the list the page was rendered from (the same
 hash the script pins); if the cached sheet changed since, the download is
 refused with 409 and the page must be reloaded and reviewed again.
+
+An optional cutoff (`cutoff`, a UTC time such as `2026-12-16T01:00`) keeps
+only the passed builds whose `Submitted (UTC)` cell is before it; a build with
+no readable submission time is left out. It is part of the pinned hash: with a
+cutoff, `list=sha:` and the script's `LIST_SHA256` are
+`sha256(<sheet sha256> "\nsubmitted before " <RFC 3339 cutoff> "\n")`, so a
+link reviewed with one cutoff is refused under another. A list without that
+column (plain lines, or a sheet lacking it) refuses a cutoff instead of
+ignoring it.
+
+The page also lists the grant transactions the send index holds (from the
+grant senders or carrying the grant memo), newest first, each hash as hex and
+as the base64 gnokey prints, and says "Batch complete" when nothing is left to
+pay.
 
 ```ini
 # /etc/systemd/system/gnoscope.service.d/grants.conf, mode 0600
