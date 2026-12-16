@@ -40,7 +40,7 @@ func TestGrantsLinksKeepQuery(t *testing.T) {
 	if sh.Code != 200 || !strings.Contains(sh.Body.String(), `FROM="`+grantFrom+`"`) {
 		t.Errorf("download: %d %s", sh.Code, sh.Body)
 	}
-	if !strings.Contains(page, `reload=1" rel="nofollow">Reload sheet`) || !strings.Contains(page, `href="?from=`+grantFrom+`&amp;mode=topup&amp;reload=1"`) {
+	if !strings.Contains(page, `reload=1" rel="nofollow">Reload sheet`) || !strings.Contains(page, `href="?from=`+grantFrom+`&amp;mode=topup&reload=1"`) {
 		t.Error("the reload link drops the query")
 	}
 }
