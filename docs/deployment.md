@@ -645,6 +645,20 @@ log line. A download of a sheet-loaded list is a GET carrying
 hash the script pins); if the cached sheet changed since, the download is
 refused with 409 and the page must be reloaded and reviewed again.
 
+An optional cutoff (`cutoff`, a UTC time such as `2026-12-16T01:00`) keeps
+only the passed builds whose `Submitted (UTC)` cell is before it; a build with
+no readable submission time is left out. It is part of the pinned hash: with a
+cutoff, `list=sha:` and the script's `LIST_SHA256` are
+`sha256(<sheet sha256> "\nsubmitted before " <RFC 3339 cutoff> "\n")`, so a
+link reviewed with one cutoff is refused under another. A list without that
+column (plain lines, or a sheet lacking it) refuses a cutoff instead of
+ignoring it.
+
+The page also lists the grant transactions the send index holds (from the
+grant senders or carrying the grant memo), newest first, each hash as hex and
+as the base64 gnokey prints, and says "Batch complete" when nothing is left to
+pay.
+
 ```ini
 # /etc/systemd/system/gnoscope.service.d/grants.conf, mode 0600
 [Service]

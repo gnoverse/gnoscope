@@ -784,6 +784,14 @@ type grantsView struct {
 	SheetPassed     int
 	SheetPin        string // "sha:<List.Hash>" when the list is the sheet
 
+	// CutoffText is the cutoff field as given, CutoffInput it in the form a
+	// datetime-local field takes. A cutoff keeps only the builds submitted
+	// before it (List.SubmittedBefore) and is part of List.Hash.
+	CutoffText  string
+	CutoffInput string
+	// LoadedAt: when this page was built, UTC.
+	LoadedAt time.Time
+
 	// Stats: the batch at a glance, display only (grants_stats.go).
 	Stats *grantsStats
 
@@ -1035,10 +1043,37 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 					v.SheetRows += n
 				}
 				v.SheetPassed = l.Status[grants.StatusPassed]
-				v.SheetPin = grantsSheetPinPrefix + l.Hash
 			}
 		}
 	}
+	// The cutoff: only builds submitted before it. It changes the list, so
+	// it is part of List.Hash, which the script and a download's pin carry.
+	// One that cannot be applied withholds the script: ignoring it would pay
+	// builds submitted after it.
+	if v.CutoffText = strings.TrimSpace(q.Get("cutoff")); v.CutoffText != "" {
+		v.CutoffInput = v.CutoffText
+		c, ok := grants.ParseUTC(v.CutoffText)
+		switch {
+		case !ok:
+			v.Blocked = fmt.Sprintf("cutoff %q is not a UTC date and time like 2026-12-16 01:00", v.CutoffText)
+		case v.List == nil:
+			if v.Blocked == "" {
+				v.Blocked = "a cutoff needs the screening sheet, and no list is loaded"
+			}
+		default:
+			v.CutoffInput = c.Format("2006-01-02T15:04")
+			if err := v.List.SubmittedBefore(c); err != nil {
+				v.Blocked = "cutoff: " + err.Error()
+			}
+		}
+		if v.Blocked != "" && (len(v.FormErrors) == 0 || v.FormErrors[len(v.FormErrors)-1] != v.Blocked) {
+			v.FormErrors = append(v.FormErrors, v.Blocked)
+		}
+	}
+	if fromSheet && v.List != nil {
+		v.SheetPin = grantsSheetPinPrefix + v.List.Hash
+	}
+	v.LoadedAt = time.Now().UTC()
 	v.Mode = q.Get("mode")
 	switch {
 	case v.Mode == "" && a.grantsMode != "":
@@ -1552,7 +1587,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 
 <section class="card" aria-labelledby="s1">
 <div class="step"><span class="no">Step 1</span><h2 id="s1">Load the screening sheet</h2></div>
-{{with .Sheet}}{{with .Copy}}<p class="sub" role="status">Loaded from the review sheet, fetched {{.At.UTC.Format "15:04"}} UTC, {{$.SheetRows}} rows, {{$.SheetPassed}} passed. <a class="btn quiet" href="?{{if $.Query}}{{$.Query}}&{{end}}reload=1" rel="nofollow">Reload sheet</a></p>{{end}}
+{{with .Sheet}}{{with .Copy}}<p class="sub" role="status">Sheet loaded at <b>{{.At.UTC.Format "2006-01-02 15:04:05"}} UTC</b>: {{$.SheetRows}} rows, {{$.SheetPassed}} passed. <a class="btn quiet" href="?{{if $.Query}}{{$.Query}}&{{end}}reload=1" rel="nofollow">Reload sheet</a></p>{{end}}
 {{if .Err}}<div class="alert" role="alert" style="margin-top:10px"><b class="err">Review sheet fetch failed{{if .Copy}}, showing the last good copy{{end}}.</b> {{.ErrAt.UTC.Format "15:04"}} UTC: {{.Err}}.{{if .Copy}} The rows below are from the copy fetched {{.Copy.At.UTC.Format "15:04"}} UTC.{{else}} Upload the sheet's CSV export below.{{end}}</div>{{end}}
 {{if .ReloadWait}}<p class="sub">The sheet reloads at most once every 30s; showing the copy above. Try again in {{secs .ReloadWait}}.</p>{{end}}
 {{else}}{{if .SheetConfigured}}<p class="sub">The uploaded or pasted list overrides the review sheet. <a href="?">Back to the review sheet</a></p>{{end}}{{end}}
@@ -1564,6 +1599,9 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <details class="field"{{if .ListText}} open{{end}}><summary class="lbl">…or paste it{{if .ListText}} (a list is loaded){{end}}</summary>
 <label for="list" class="help">The sheet's CSV, or plain lines of addresses and gno.land/r or gno.land/p paths. Empty: every creator.</label>
 <textarea id="list" name="list" rows="6" spellcheck="false">{{.ListText}}</textarea></details>
+<div class="field"><label for="cutoff">Only builds submitted before (UTC, optional)</label>
+<input id="cutoff" name="cutoff" type="datetime-local" step="60" value="{{.CutoffInput}}">
+<span class="help">Read from the sheet's "Submitted (UTC)" column; a build with no submission time is left out too. Empty: every passed build. The cutoff is part of the list sha256 the script pins.{{if and .List .List.CSV (not .List.HasSubmitted)}} <b class="err">This sheet has no "Submitted (UTC)" column: no cutoff possible.</b>{{end}}</span></div>
 <div class="field"><label for="from">Sending gnokey address</label>
 <input id="from" name="from" value="{{.From}}" placeholder="g1…" autocomplete="off">
 <span class="help">The key that signs the batch on {{.PayNet}}. Needed for steps 3 and 4.</span></div>
@@ -1588,6 +1626,11 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 {{if .List}}
 <h3>Eligibility list: mode {{.Mode}}</h3>
 <p class="sub">{{if .List.CSV}}Screening sheet: only rows with Status "Passed to next round" are read{{range $k, $n := .List.Status}}; {{$k}} {{$n}}{{end}}.{{else}}Plain lines of addresses and paths.{{end}} {{if eq .Mode "new"}}Mode new pays the whole grant, only to addresses that received nothing yet.{{else}}Mode topup pays due minus received, rounded up to 50.{{end}}</p>
+{{if not .List.Cutoff.IsZero}}<p class="sub"><b>Cutoff: only builds submitted before {{.List.Cutoff.Format "2006-01-02 15:04"}} UTC.</b> {{len .List.Builds}} passed builds kept, {{len .List.Excluded}} left out.</p>
+{{if .List.Excluded}}<details class="field"><summary class="lbl">{{len .List.Excluded}} passed builds left out by the cutoff</summary>
+<div class="wrap short"><table><thead><tr><th class="n">row</th><th>build</th><th>submitted (UTC)</th></tr></thead><tbody>
+{{range .List.Excluded}}<tr><td class="n">{{.Row}}</td><td>{{.Name}}</td><td>{{if .Submitted}}{{.Submitted}}{{else}}<span class="err">none</span>{{end}}</td></tr>{{end}}
+</tbody></table></div></details>{{end}}{{end}}
 <div class="chips"><span>eligible builds<b>{{total .}}</b></span><span>matched creators<b>{{.Matched}}</b></span><span>already paid (batch 1)<b>{{.AlreadyPaid}}</b></span><span>to pay now<b>{{.PositiveDeltas}}</b></span><span>total, GNOT<b>{{num .TotalDelta}}</b></span><span>with fees, GNOT<b>{{gnot .TotalWithFees}}</b></span><span>unmatched<b>{{len .Unmatched}}</b></span></div>
 {{if .Unmatched}}
 <h3><span class="pill warn">not paid</span> Unmatched: {{len .Unmatched}} eligible builds name no {{.SourceNet}} deployer</h3>
@@ -1653,6 +1696,8 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <section class="card" aria-labelledby="s4">
 <div class="step"><span class="no">Step 4</span><h2 id="s4">Download and run the script</h2></div>
 {{if and .Script (not .Incomplete) (not .IndexStale) (not .SeqMismatch)}}
+<div class="alert done" role="note" style="margin-top:12px"><p><b>This script pays {{.PositiveDeltas}} address{{if ne .PositiveDeltas 1}}es{{end}} {{num .TotalDelta}} GNOT from {{.From}}.</b> It never pays an address twice, stops if anything changed on chain since this page was loaded ({{.LoadedAt.Format "2006-01-02 15:04"}} UTC), asks you to type yes before signing, and is safe to run again after an interruption.</p>
+<p class="sub">Mode {{.Mode}}{{with .Sheet}}{{with .Copy}} · sheet loaded at {{.At.UTC.Format "2006-01-02 15:04"}} UTC{{end}}{{end}}{{if .List}}{{if not .List.Cutoff.IsZero}} · builds submitted before {{.List.Cutoff.Format "2006-01-02 15:04"}} UTC{{else}} · no submission cutoff{{end}} · list sha256 {{printf "%.12s" .List.Hash}}…{{end}}</p></div>
 <p class="sub">Run it with KEY set to the gnokey key name of {{.From}}. It checks the chain before it signs.</p>
 <div class="actions">{{if listed .}}<button form="gf" name="format" value="sh">Download script</button> <button class="quiet" form="gf" name="format" value="csv">Download CSV of the rows to pay</button>{{else}}<a class="btn" href="?{{.Query}}{{with .SheetPin}}&list={{.}}{{end}}&format=sh" rel="nofollow">Download script</a> <a class="btn quiet" href="?{{.Query}}{{with .SheetPin}}&list={{.}}{{end}}&format=csv" rel="nofollow">CSV of the rows to pay</a>{{end}} <button type="button" class="quiet copy" data-copy="#script">Copy script</button></div>
 <pre id="script">{{.Script}}</pre>
@@ -1666,7 +1711,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <p>Who is eligible: a build that passed the screening sheet (Status "Passed to next round"), whose deployer address has a working latest realm on <b>{{.SourceNet}}</b>. One grant per address, topped up in steps of 50 GNOT.</p>
 <p>A grant is max(50, ceil(cost/50)×50) GNOT for the address's working packages, latest version only; the delta (to pay) is what is still owed, rounded up to 50. Published on <b>{{.SourceNet}}</b>, paid on <b>{{.PayNet}}</b>.</p>
 {{with .Snap}}<p>Gas price {{.GasPriceUgnot}} ugnot per {{.GasPriceGas}} gas, storage {{.StoragePrice}} ugnot/byte ({{.StorageSource}}).</p>{{end}}
-{{if .List}}<p>List sha256 <code>{{.List.Hash}}</code>, pinned in the script.</p>{{end}}
+{{if .List}}<p>List sha256 <code>{{.List.Hash}}</code>, pinned in the script.{{if not .List.Cutoff.IsZero}} It is the sheet's sha256 <code>{{.List.SourceHash}}</code> combined with the cutoff {{.List.Cutoff.Format "2006-01-02 15:04"}} UTC.{{end}}</p>{{end}}
 <p>No script is offered while the measurement is incomplete, the {{.PayNet}} send index lags, or the sending key signed something the index has not seen.</p>
 </details>
 </main>
