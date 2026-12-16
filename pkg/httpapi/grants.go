@@ -1480,7 +1480,7 @@ details.adv{margin-top:16px} details.adv > summary{color:var(--fg2)}
 .alert{border:1px solid var(--red);border-left-width:4px;border-radius:8px;background:var(--bg2);padding:12px 16px}
 .alert.info{border-color:var(--border);border-left-color:var(--fg2)}
 .alert.done{border-color:var(--green)} .alert.done b{color:var(--green)}
-td.hash{font-size:12px;min-width:30ch} td.hash small{display:block;color:var(--fg2)}
+td.hash{font-size:12px;min-width:30ch} td.t{white-space:nowrap} td.hash small{display:block;color:var(--fg2)}
 .err{color:var(--red)}
 .pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:400;border:1px solid var(--border);color:var(--fg2);white-space:nowrap;font-variant-numeric:tabular-nums}
 .pill.ok{color:var(--green);border-color:var(--green)} .pill.warn{color:var(--amber);border-color:var(--amber)} .pill.pay{color:var(--accent);border-color:var(--accent);font-weight:600} .pill.bad{color:var(--red);border-color:var(--red)}
@@ -1726,7 +1726,7 @@ document.addEventListener("click",function(e){var t=e.target.closest&&e.target.c
 {{if .Batches}}
 <p class="sub">Grant transactions on {{.PayNet}} in the gnoscope send index (from the grant senders, or carrying the memo "Gnome Tavern gas grant"), newest first. The second hash is the form gnokey prints.</p>
 <div class="wrap short"><table><thead><tr><th>time</th><th class="n">height</th><th>tx hash</th><th class="n">payments</th><th class="n">GNOT</th><th>status</th><th>from</th></tr></thead><tbody>
-{{range .Batches}}<tr><td>{{.Time}}</td><td class="n"><a href="/block/{{.Height}}?network={{$.PayNet}}">{{.Height}}</a></td>
+{{range .Batches}}<tr><td class="t">{{.Time}}</td><td class="n"><a href="/block/{{.Height}}?network={{$.PayNet}}">{{.Height}}</a></td>
 <td class="hash">{{if .Hex}}<a href="/tx/{{.Hex}}?network={{$.PayNet}}" data-copy="{{.Hex}}" title="open in gnoscope">{{.Hex}}</a>{{end}}<small data-copy="{{.B64}}">{{.B64}}</small></td>
 <td class="n">{{.Payments}}</td><td class="n">{{gnot .Ugnot}}</td>
 <td>{{if .Success}}<span class="pill ok">ok</span>{{else}}<span class="pill bad">failed, nothing paid</span>{{end}}</td>
