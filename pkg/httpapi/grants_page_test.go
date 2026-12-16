@@ -10,6 +10,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/gnoverse/gnoscope/pkg/grants"
+	"github.com/gnoverse/gnoscope/pkg/store"
 )
 
 // The /grants redesign (2026-12-15) changed markup only. These pin the contract
@@ -155,5 +158,76 @@ func TestGrantsModeTucked(t *testing.T) {
 				t.Error("the warning does not count the skipped top-up")
 			}
 		})
+	}
+}
+
+// After batch 2, Ryan pasted the gnokey tx hashes to someone to check on
+// chain. The page lists the grant transactions itself, hex and base64, and
+// says plainly when nothing is left to pay.
+func TestGrantsBatchesSent(t *testing.T) {
+	a, list := grantsListSetup(t)
+	const (
+		hex1 = "74344059be47589b688ddc5bcb9aa65a077a03f5e0a4b249e22077368ac093a8"
+		hex2 = "a3fcc06d97a1d733ad22c7b7187ba463d7df097795969f3f11095780580a359c"
+	)
+	page := func() string {
+		grantsReadsReset()
+		return grantsPost(t, a, map[string]string{"from": grantFrom, "list": list}, "").Body.String()
+	}
+	before := page()
+	if strings.Contains(before, "Batch complete") {
+		t.Fatal("complete before anything was sent")
+	}
+	if !strings.Contains(before, `id="sent"`) || !strings.Contains(before, "B1") {
+		t.Error("batch 1 (tx B1) is not listed")
+	}
+	h := grantsTestHead - 2
+	for _, b := range []struct{ hexh, to, amt string }{
+		{hex1, grantB, "150000000ugnot"},
+		{hex2, grantA, "50000000ugnot"},
+	} {
+		h++
+		_, b64 := grantsTxHashes(b.hexh)
+		if err := a.db.UpsertTxMemos(grantsPayNetwork, []store.TxMemoRow{{Hash: b64, Memo: grants.Memo, BlockHeight: h, BlockTime: "2026-12-16T01:12:40Z"}}); err != nil {
+			t.Fatal(err)
+		}
+		// From a key nobody listed: the memo alone makes it a grant.
+		if err := a.db.InsertBankSend(grantsPayNetwork, b64, h, "2026-12-16T01:12:40Z", grantC, b.to, b.amt, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := page()
+	_, b64 := grantsTxHashes(hex1)
+	for _, want := range []string{
+		"Batch complete: nothing left to pay</b>, 2 addresses settled, 250.00 GNOT sent",
+		`href="/tx/` + hex1 + `?network=` + grantsPayNetwork + `"`,
+		html.EscapeString(b64),
+		`id="showall" aria-label="also show the rows with nothing to pay" checked`,
+	} {
+		if !strings.Contains(after, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+	if i1, i2 := strings.Index(after, hex2), strings.Index(after, hex1); i1 < 0 || i2 < 0 || i1 > i2 {
+		t.Error("batches are not newest first")
+	}
+	if strings.Contains(after, `id="s3"`) || strings.Contains(after, `id="s4"`) {
+		t.Error("steps 3 and 4 still shown with nothing to pay")
+	}
+}
+
+func TestGrantsTxHashes(t *testing.T) {
+	const hx = "74344059be47589b688ddc5bcb9aa65a077a03f5e0a4b249e22077368ac093a8"
+	_, b64 := grantsTxHashes(hx)
+	for _, tc := range []struct{ in, hex, b64 string }{
+		{b64, hx, b64},
+		{hx, hx, b64},
+		{"0x" + strings.ToUpper(hx), hx, b64},
+		{"B1", "", "B1"},
+	} {
+		h, b := grantsTxHashes(tc.in)
+		if h != tc.hex || b != tc.b64 {
+			t.Errorf("grantsTxHashes(%q) = %q, %q; want %q, %q", tc.in, h, b, tc.hex, tc.b64)
+		}
 	}
 }

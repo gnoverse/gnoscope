@@ -14,7 +14,9 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,7 @@ import (
 
 	"github.com/gnoverse/gnoscope/pkg/config"
 	"github.com/gnoverse/gnoscope/pkg/grants"
+	"github.com/gnoverse/gnoscope/pkg/store"
 )
 
 // GrantsPath is the page's route.
@@ -780,6 +783,52 @@ type grantsView struct {
 
 	// Stats: the batch at a glance, display only (grants_stats.go).
 	Stats *grantsStats
+
+	// Batches: the grant transactions in the send index, newest first,
+	// display only. Complete: the list is measured and nothing is left to
+	// pay, so the page says so instead of showing empty steps.
+	Batches  []grantBatch
+	Complete bool
+}
+
+// grantBatch is one grant transaction as the page shows it: Hex is the hash
+// as hex, the form explorers use; B64 as gnokey prints it and the indexer
+// stores it. Either is "" when the stored hash is not a 32-byte hash.
+type grantBatch struct {
+	Hex, B64 string
+	Height   int64
+	Time     string
+	From     string
+	Payments int
+	Ugnot    int64
+	Success  bool
+}
+
+// grantsTxHashes returns a stored tx hash as hex and as base64. The indexer
+// stores base64; a hex one is accepted too.
+func grantsTxHashes(h string) (hexs, b64 string) {
+	if raw, err := base64.StdEncoding.DecodeString(h); err == nil && len(raw) == 32 {
+		return hex.EncodeToString(raw), h
+	}
+	if raw, err := hex.DecodeString(strings.TrimPrefix(strings.ToLower(h), "0x")); err == nil && len(raw) == 32 {
+		return hex.EncodeToString(raw), base64.StdEncoding.EncodeToString(raw)
+	}
+	return "", h
+}
+
+func grantBatches(txs []store.GrantTx) []grantBatch {
+	out := make([]grantBatch, 0, len(txs))
+	for _, t := range txs {
+		b := grantBatch{Height: t.Height, From: t.From, Payments: t.Payments, Ugnot: t.Ugnot, Success: t.Success}
+		b.Hex, b.B64 = grantsTxHashes(t.TxHash)
+		if tm, err := time.Parse(time.RFC3339, t.Time); err == nil {
+			b.Time = tm.UTC().Format("2006-01-02 15:04:05 UTC")
+		} else {
+			b.Time = t.Time
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 // grantsMaxBody caps a POST to /grants: the list plus the other fields and
@@ -1148,6 +1197,13 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Stats = grantsBuildStats(all, v.Mode, daily, derr, now)
 		v.Incomplete = v.Snap.Incomplete
+		// Display only, like the chart: a failed read leaves the list empty.
+		txs, terr := a.db.GrantTxs(grantsPayNetwork, senders, grants.Memo)
+		if terr != nil {
+			log.Printf("grants: batches: %v", terr)
+		}
+		v.Batches = grantBatches(txs)
+		v.Complete = len(pay) == 0 && len(all) > 0 && v.SkippedTopups == 0 && len(v.Incomplete) == 0 && v.IndexStale == "" && v.Blocked == ""
 		// No script from partial numbers: an incomplete row's delta is a
 		// lower bound, and a batch built on it underpays. None from a stale
 		// send index either: its received is too low, and that overpays.
@@ -1385,6 +1441,8 @@ details > summary{cursor:pointer}
 details.adv{margin-top:16px} details.adv > summary{color:var(--fg2)}
 .alert{border:1px solid var(--red);border-left-width:4px;border-radius:8px;background:var(--bg2);padding:12px 16px}
 .alert.info{border-color:var(--border);border-left-color:var(--fg2)}
+.alert.done{border-color:var(--green)} .alert.done b{color:var(--green)}
+td.hash{font-size:12px;min-width:30ch} td.hash small{display:block;color:var(--fg2)}
 .err{color:var(--red)}
 .pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:400;border:1px solid var(--border);color:var(--fg2);white-space:nowrap;font-variant-numeric:tabular-nums}
 .pill.ok{color:var(--green);border-color:var(--green)} .pill.warn{color:var(--amber);border-color:var(--amber)} .pill.pay{color:var(--accent);border-color:var(--accent);font-weight:600} .pill.bad{color:var(--red);border-color:var(--red)}
@@ -1459,6 +1517,8 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 {{end}}
 
 {{if eq .Mode "new"}}<div class="alert" role="alert"><b class="err">Mode new: top-ups are skipped.</b> {{if .SkippedTopups}}{{if eq .SkippedTopups 1}}1 address paid before is{{else}}{{.SkippedTopups}} addresses paid before are{{end}} still owed {{num .SkippedTopupGnot}} GNOT and get nothing in this batch. {{end}}The usual mode is topup, which also pays every first grant. <a href="?{{.TopupQuery}}">Switch to topup</a>{{if listed .}} (then load the list again){{end}}.</div>{{end}}
+{{if .Complete}}<div class="alert done" role="status"><b>Batch complete: nothing left to pay</b>, {{len .PayRows}} address{{if ne (len .PayRows) 1}}es{{end}} settled, {{gnot .TotalReceived}} GNOT sent. The transactions are listed under Batches sent.</div>
+{{template "batches" .}}{{end}}
 {{if .Snap}}
 <section class="kpis" aria-label="Summary">
 <div class="card"><div class="cap">Eligible addresses</div><div class="big">{{len .PayRows}}</div><div class="note">{{if .List}}named by the sheet, with a working realm{{else}}every deployer with a working realm (no sheet loaded){{end}}</div></div>
@@ -1542,7 +1602,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 {{end}}{{end}}
 {{$settled := settled .Rows}}
 <h3>Payouts</h3>
-<input type="checkbox" id="showall" aria-label="also show the rows with nothing to pay">
+<input type="checkbox" id="showall" aria-label="also show the rows with nothing to pay"{{if .Complete}} checked{{end}}>
 <div class="tools">
 <label for="min">Only rows paying at least</label> <input id="min" name="min" type="number" step="50" value="{{.Min}}" form="gf"> GNOT <button class="quiet" form="gf" type="submit">Apply</button>
 {{if $settled}}<label class="toggle" for="showall"><span class="sw"></span>also show the {{$settled}} rows with nothing to pay</label>{{end}}
@@ -1572,6 +1632,7 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 </tbody></table></div>
 </section>
 
+{{if not .Complete}}
 <section class="card" aria-labelledby="s3">
 <div class="step"><span class="no">Step 3</span><h2 id="s3">Fund the sending key</h2></div>
 {{if .Incomplete}}<p class="err" style="margin-top:10px">Script withheld until the measurement is complete.</p>
@@ -1594,6 +1655,8 @@ svg.viz{display:block;width:100%;height:auto;overflow:visible}
 <pre id="script">{{.Script}}</pre>
 {{else}}<p class="muted" style="margin-top:10px">The script appears here once step 3 shows an amount.</p>{{end}}
 </section>
+{{template "batches" .}}
+{{end}}
 {{end}}
 
 <details class="rules"><summary>How the amounts are computed</summary>
@@ -1609,4 +1672,19 @@ document.documentElement.className+=" js";
 document.addEventListener("click",function(e){var t=e.target.closest&&e.target.closest("[data-copy]");if(!t||!navigator.clipboard)return;var s=t.getAttribute("data-copy");if(s.charAt(0)==="#"){var el=document.querySelector(s);s=el?el.textContent:""}navigator.clipboard.writeText(s).then(function(){t.classList.add("copied");setTimeout(function(){t.classList.remove("copied")},1400)})});
 </script>
 </body></html>
+{{define "batches"}}
+<section class="card" aria-labelledby="sent">
+<h2 id="sent">Batches sent</h2>
+{{if .Batches}}
+<p class="sub">Grant transactions on {{.PayNet}} in the gnoscope send index (from the grant senders, or carrying the memo "Gnome Tavern gas grant"), newest first. The second hash is the form gnokey prints.</p>
+<div class="wrap short"><table><thead><tr><th>time</th><th class="n">height</th><th>tx hash</th><th class="n">payments</th><th class="n">GNOT</th><th>status</th><th>from</th></tr></thead><tbody>
+{{range .Batches}}<tr><td>{{.Time}}</td><td class="n"><a href="/block/{{.Height}}?network={{$.PayNet}}">{{.Height}}</a></td>
+<td class="hash">{{if .Hex}}<a href="/tx/{{.Hex}}?network={{$.PayNet}}" data-copy="{{.Hex}}" title="open in gnoscope">{{.Hex}}</a>{{end}}<small data-copy="{{.B64}}">{{.B64}}</small></td>
+<td class="n">{{.Payments}}</td><td class="n">{{gnot .Ugnot}}</td>
+<td>{{if .Success}}<span class="pill ok">ok</span>{{else}}<span class="pill bad">failed, nothing paid</span>{{end}}</td>
+<td><span class="addr" title="{{.From}}" data-copy="{{.From}}">{{short .From}}</span></td></tr>
+{{end}}</tbody></table></div>
+{{else}}<p class="muted" style="margin-top:10px">No grant transaction in the {{.PayNet}} send index yet.</p>{{end}}
+</section>
+{{end}}
 `

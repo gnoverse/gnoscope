@@ -172,3 +172,59 @@ func (d *DB) GrantsReceived(network string, senders []string, memo string) (map[
 	}
 	return out, rows.Err()
 }
+
+// GrantTx is one transaction of grant sends: TxHash as indexed (base64),
+// Payments its bank sends, Ugnot their sum, Success false when it failed.
+type GrantTx struct {
+	TxHash   string
+	Height   int64
+	Time     string
+	From     string
+	Payments int
+	Ugnot    int64
+	Success  bool
+}
+
+// GrantTxs lists the transactions holding the sends GrantsReceived counts
+// (from any of senders, or in a transaction whose memo is memo), newest
+// first, failed ones included so a batch that did not land is visible.
+func (d *DB) GrantTxs(network string, senders []string, memo string) ([]GrantTx, error) {
+	if len(senders) == 0 && memo == "" {
+		return nil, nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	args := []any{network}
+	var match []string
+	if len(senders) > 0 {
+		for _, s := range senders {
+			args = append(args, s)
+		}
+		match = append(match, `b.from_address IN (?`+strings.Repeat(",?", len(senders)-1)+`)`)
+	}
+	if memo != "" {
+		args = append(args, memo)
+		match = append(match, `EXISTS (SELECT 1 FROM tx_memos m WHERE m.network = b.network AND m.tx_hash = b.tx_hash AND m.memo = ?)`)
+	}
+	rows, err := d.db.Query(`
+		SELECT b.tx_hash, MAX(b.block_height), COALESCE(MAX(b.block_time), ''), MIN(b.from_address),
+			COUNT(*), SUM(COALESCE(b.ugnot_amount, 0)), MIN(b.success)
+		FROM bank_sends b
+		WHERE b.network = ? AND (`+strings.Join(match, " OR ")+`)
+		GROUP BY b.tx_hash
+		ORDER BY MAX(b.block_height) DESC, b.tx_hash`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GrantTx
+	for rows.Next() {
+		var g GrantTx
+		if err := rows.Scan(&g.TxHash, &g.Height, &g.Time, &g.From, &g.Payments, &g.Ugnot, &g.Success); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}

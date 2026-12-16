@@ -58,3 +58,57 @@ func TestGrantQueries(t *testing.T) {
 		t.Errorf("no senders and no memo should receive nothing, got %v", got)
 	}
 }
+
+func TestGrantTxs(t *testing.T) {
+	db, err := NewDB(filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`INSERT INTO bank_sends (network, tx_hash, block_height, block_time, from_address, to_address, amount, ugnot_amount, success) VALUES
+			('gnoland1', 'B1', 10, '2026-12-11T10:00:00Z', 'g1grant', 'g1a', '50000000ugnot', 50000000, 1),
+			('gnoland1', 'B1', 10, '2026-12-11T10:00:00Z', 'g1grant', 'g1b', '100000000ugnot', 100000000, 1),
+			('gnoland1', 'B2', 20, '2026-12-16T01:00:00Z', 'g1grant', 'g1c', '50000000ugnot', 50000000, 0),
+			('gnoland1', 'M1', 30, '2026-12-16T02:00:00Z', 'g1stranger', 'g1d', '50000000ugnot', 50000000, 1),
+			('gnoland1', 'X1', 40, '2026-12-16T03:00:00Z', 'g1other', 'g1e', '7ugnot', 7, 1),
+			('onyx', 'O1', 50, '2026-12-16T04:00:00Z', 'g1grant', 'g1a', '9ugnot', 9, 1)`,
+		`INSERT INTO tx_memos (network, tx_hash, memo, block_height) VALUES ('gnoland1', 'M1', 'grant memo', 30)`,
+	} {
+		if _, err := db.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		senders []string
+		memo    string
+		want    []GrantTx
+	}{
+		{"nothing to match", nil, "", nil},
+		{"senders, newest first, failed kept", []string{"g1grant"}, "", []GrantTx{
+			{TxHash: "B2", Height: 20, Time: "2026-12-16T01:00:00Z", From: "g1grant", Payments: 1, Ugnot: 50000000},
+			{TxHash: "B1", Height: 10, Time: "2026-12-11T10:00:00Z", From: "g1grant", Payments: 2, Ugnot: 150000000, Success: true},
+		}},
+		{"memo from any signer", []string{"g1grant"}, "grant memo", []GrantTx{
+			{TxHash: "M1", Height: 30, Time: "2026-12-16T02:00:00Z", From: "g1stranger", Payments: 1, Ugnot: 50000000, Success: true},
+			{TxHash: "B2", Height: 20, Time: "2026-12-16T01:00:00Z", From: "g1grant", Payments: 1, Ugnot: 50000000},
+			{TxHash: "B1", Height: 10, Time: "2026-12-11T10:00:00Z", From: "g1grant", Payments: 2, Ugnot: 150000000, Success: true},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := db.GrantTxs("gnoland1", tc.senders, tc.memo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d txs, want %d: %+v", len(got), len(tc.want), got)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("tx %d = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
