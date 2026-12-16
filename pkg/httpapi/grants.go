@@ -724,9 +724,12 @@ type grantsView struct {
 	Script         string
 	FundGnot       int64
 	Txs            int
-	Query          string
-	SourceNet      string
-	PayNet         string
+	// Query is the page's query, encoded: template.URL, because after "?" in
+	// an href html/template escapes a plain string as one value, turning
+	// from=g1… into from%3dg1… and dropping every field from the link.
+	Query     template.URL
+	SourceNet string
+	PayNet    string
 
 	// IndexedHeight is the last indexed call or send on PayNet, ChainHead the
 	// chain's head (0: unknown). IndexStale, non-empty, withholds the script.
@@ -755,7 +758,7 @@ type grantsView struct {
 	// page's query in mode topup.
 	SkippedTopups    int
 	SkippedTopupGnot int64
-	TopupQuery       string
+	TopupQuery       template.URL
 	List             *grants.List
 	ListText         string
 	Blocked          string
@@ -1307,9 +1310,9 @@ func (a *API) HandleGrants(w http.ResponseWriter, r *http.Request) {
 	if !q.Has("mode") && a.grantsMode != "" {
 		keep.Set("mode", v.Mode)
 	}
-	v.Query = keep.Encode()
+	v.Query = template.URL(keep.Encode())
 	keep.Set("mode", grants.ModeTopup)
-	v.TopupQuery = keep.Encode()
+	v.TopupQuery = template.URL(keep.Encode())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -1339,7 +1342,7 @@ var grantsTmpl = template.Must(template.New("grants").Funcs(template.FuncMap{
 		}
 		u := "?sort=" + key + "&desc=" + desc
 		if v.Query != "" {
-			u += "&" + v.Query
+			u += "&" + string(v.Query)
 		}
 		return u
 	},
