@@ -7,6 +7,19 @@
       "description": "The official blog, rendered on chain. Posts are published by an admin through the realm rather than by a deploy."
     },
     {
+      "path": "gno.land/r/g1uet8ku029y7m5u0zrpgt3lfm9rzgunwue9djp4/kestrel/v1/dex",
+      "name": "Kestrel",
+      "category": "defi",
+      "description": "On-chain O(log N) AVL Central Limit Order Book (CLOB) DEX with typed cross-realm Go Hook Realms (VolGuard EWMA fees, LoyaltyVIP rebates), zero-dust escrow vaults, 1-tx atomic grids, and native gnoweb SVG depth charts.",
+      "url": "https://kestrel-tools.pages.dev",
+      "covers": [
+        "gno.land/r/g1uet8ku029y7m5u0zrpgt3lfm9rzgunwue9djp4/kestrel/v1/hookfactory",
+        "gno.land/r/g1uet8ku029y7m5u0zrpgt3lfm9rzgunwue9djp4/kestrel/volhook",
+        "gno.land/r/g1uet8ku029y7m5u0zrpgt3lfm9rzgunwue9djp4/kestrel/loyaltyhook",
+        "gno.land/r/g1uet8ku029y7m5u0zrpgt3lfm9rzgunwue9djp4/kestrel/tokens"
+      ]
+    },
+    {
       "path": "gno.land/r/gnoland/boards2/v0",
       "name": "Boards2",
       "category": "social",
